@@ -1,0 +1,1 @@
+[{"name": "testEmptySortLimitZero", "q1": "SELECT * FROM EMP AS EMP ORDER BY EMP.DEPTNO FETCH NEXT 0 ROWS ONLY", "q2": "SELECT * FROM (VALUES) AS t1"}]

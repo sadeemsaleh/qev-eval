@@ -1,0 +1,1 @@
+[{"name": "testReduceConstantsRequiresExecutor", "q1": "SELECT * FROM (VALUES  (1, 2)) AS t WHERE 1 + 2 > 3 + NULL", "q2": "SELECT * FROM (VALUES  (1, 2)) AS t1 WHERE 1 + 2 > 3 + NULL"}]

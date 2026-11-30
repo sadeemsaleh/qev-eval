@@ -1,0 +1,1 @@
+[{"name": "testPullConstantThroughAggregateAllLiterals", "q1": "SELECT 4, 2 + 3, MAX(5) FROM EMP AS EMP GROUP BY 4, 2 + 3", "q2": "SELECT 4, 2 + 3, MAX(5) FROM EMP AS EMP0 GROUP BY 4"}]

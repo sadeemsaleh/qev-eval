@@ -1,0 +1,1 @@
+[{"name": "testReduceCastTimeUnchanged", "q1": "SELECT CAST(TIME '12:34:56' AS TIMESTAMP(0)) FROM EMP AS EMP", "q2": "SELECT CAST(TIME '12:34:56' AS TIMESTAMP(0)) FROM EMP AS EMP0"}]

@@ -1,0 +1,1 @@
+[{"name": "testEmptyMinus", "q1": "SELECT * FROM (SELECT * FROM (VALUES  (30, 3)) AS t WHERE t.EXPR$0 > 30 EXCEPT SELECT * FROM (VALUES  (20, 2)) AS t1) AS t2 EXCEPT SELECT * FROM (VALUES  (40, 4)) AS t3", "q2": "SELECT * FROM (VALUES) AS t5"}]

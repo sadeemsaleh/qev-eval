@@ -1,0 +1,1 @@
+[{"name": "testReduceConstantsNullEqualsOne", "q1": "SELECT COUNT(*) FROM EMP AS EMP WHERE NULL = 1", "q2": "SELECT COUNT(*) FROM (VALUES) AS t2"}]

@@ -1,0 +1,1 @@
+[{"name": "testReduceExpressionsNot", "q1": "SELECT * FROM (VALUES  (FALSE),  (TRUE)) AS t WHERE NOT t.EXPR$0", "q2": "SELECT * FROM (VALUES  (FALSE),  (TRUE)) AS t1 WHERE NOT t1.EXPR$0"}]

@@ -1,12 +1,24 @@
 {
-  "name": "QEV evaluation: SQLSolver",
+  "name": "QEV unified evaluation",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
-  "hostRequirements": { "cpus": 4 },
+  "hostRequirements": {
+    "cpus": 4
+  },
   "features": {
-    "ghcr.io/devcontainers/features/java:1": { "version": "17" }
+    "ghcr.io/devcontainers/features/java:1": {
+      "version": "17",
+      "additionalVersions": "11",
+      "installMaven": true
+    }
   },
   "customizations": {
-    "vscode": { "settings": { "java.import.exclusions": ["**/tools/**"] } }
+    "vscode": {
+      "settings": {
+        "java.import.exclusions": [
+          "**/tools/**"
+        ]
+      }
+    }
   },
-  "postCreateCommand": "git clone -q https://github.com/SJTU-IPADS/SQLSolver.git tools/SQLSolver && cd tools/SQLSolver && git checkout -q dcc2a91d8971a4c4d30b055f99d7d8428a1b754b && ./gradlew -q compileJava fatjar && ls build/libs"
+  "postCreateCommand": "bash setup/all.sh 2>&1 | tee setup.log"
 }

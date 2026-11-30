@@ -1,0 +1,1 @@
+[{"name": "testEmptyAggregate", "q1": "SELECT SUM(t.EMPNO) FROM (VALUES) AS t GROUP BY t.DEPTNO", "q2": "SELECT * FROM (VALUES) AS t2"}]

@@ -1,0 +1,1 @@
+[{"name": "testReduceConstantsNegated", "q1": "SELECT EMP.EMPNO FROM EMP AS EMP WHERE EMP.EMPNO = 10 AND NOT EMP.EMPNO = 10", "q2": "SELECT t1.EMPNO FROM (VALUES) AS t1"}]

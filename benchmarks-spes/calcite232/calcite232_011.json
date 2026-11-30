@@ -1,0 +1,1 @@
+[{"name": "testEmptyAggregateEmptyKeyWithAggregateValuesRule", "q1": "SELECT COUNT(*), SUM(t.EMPNO) FROM (VALUES) AS t", "q2": "SELECT * FROM (VALUES  (0, NULL)) AS t1"}]
