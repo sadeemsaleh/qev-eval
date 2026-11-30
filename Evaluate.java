@@ -14,7 +14,9 @@ import java.util.concurrent.TimeUnit;
  *   java Evaluate.java <verifier> [seconds] [repetitions] [first N pairs]   run one verifier
  *   java Evaluate.java all        [seconds] [repetitions]                   run every verifier
  *   java Evaluate.java compare                                              tables and charts
- * Verifiers: sqlsolver, spes
+ * Verifiers: sqlsolver, spes, verieql
+ * In every repetition the pairs run in a different random order (seed = repetition number), so that
+ * the order cannot bias the times; each pair keeps its fixed ID, and results are written in ID order.
  * Defaults: 60 seconds per pair, 3 repetitions of calcite232, all pairs.
  * Example quick test: java Evaluate.java spes 5 1 3
  *
@@ -135,11 +137,71 @@ public class Evaluate {
         }
     }
 
-    static final List<Verifier> VERIFIERS = List.of(new SQLSolver(), new Spes());
+    // ---------------------------------------------------------------- VeriEQL
+    /**
+     * VeriEQL (bounded verification): one line of benchmarks-verieql/<benchmark>.jsonlines per pair.
+     * It checks bounds 1..MAX_BOUND and stops at the first counterexample. Its own timeout applies to
+     * each bound; our per-pair limit applies to the whole run, as for the other verifiers.
+     * EQ means "equivalent up to the bound", not a proof.
+     */
+    static class VeriEQL implements Verifier {
+        static final int MAX_BOUND = 5;
+        final Path home = TOOLS.resolve("VeriEQL");
+        final Path python = TOOLS.resolve("verieql-venv/bin/python");
+        public String name() { return "verieql"; }
+
+        public Map<String, List<Path[]>> benchmarks() throws IOException {
+            Map<String, List<Path[]>> out = new LinkedHashMap<>();
+            try (var f = Files.list(Paths.get("benchmarks-verieql"))) {
+                for (Path p : f.filter(x -> x.toString().endsWith(".jsonlines")).sorted().toList()) {
+                    String name = p.getFileName().toString().replace(".jsonlines", "");
+                    List<Path[]> pairs = new ArrayList<>();
+                    int n = Files.readAllLines(p).size();
+                    for (int i = 0; i < n; i++) pairs.add(new Path[]{p.toAbsolutePath(), Paths.get(Integer.toString(i))});
+                    out.put(name, pairs);
+                }
+            }
+            // the shared benchmark first, as for the other verifiers
+            Map<String, List<Path[]>> ordered = new LinkedHashMap<>();
+            if (out.containsKey(SHARED)) ordered.put(SHARED, out.remove(SHARED));
+            ordered.putAll(out);
+            return ordered;
+        }
+
+        public String run(Path[] pair, Path tmp, int seconds) throws Exception {
+            if (!Files.exists(python)) throw new IllegalStateException("VeriEQL is not set up: run  bash setup/verieql.sh");
+            String line = Files.readAllLines(pair[0]).get(Integer.parseInt(pair[1].toString()));
+            Files.writeString(tmp.resolve("pair.jsonlines"), line + "\n");
+            Path res = tmp.resolve("result.out");
+            ProcessBuilder pb = new ProcessBuilder(python.toString(), "-m", "parallel.cli_within_bound",
+                    "-f", tmp.resolve("pair.jsonlines").toString(), "-s", "" + MAX_BOUND, "-t", "" + seconds,
+                    "-c", "1", "-o", res.toString()).directory(home.toFile());
+            if (!runWithLimit(pb, tmp, seconds)) return null;
+            if (!nonEmpty(res)) return "ERROR";
+            // the result line holds e.g. "states":["EQU","EQU","NEQ"]: one state per bound
+            String json = Files.readString(res);
+            int a = json.indexOf("\"states\":[");
+            if (a < 0) return "ERROR";
+            String arr = json.substring(a + 10, json.indexOf(']', a));
+            List<String> states = new ArrayList<>();
+            for (String x : arr.split(",")) if (!x.isBlank()) states.add(x.replace("\"", "").trim());
+            if (states.isEmpty()) return "ERROR";
+            if (states.contains("NEQ")) return "NEQ";                   // a counterexample was found
+            String last = states.get(states.size() - 1);
+            return switch (last) {
+                case "EQU" -> "EQ";                                      // equivalent up to the bound
+                case "TMO", "OOM" -> "TIMEOUT";
+                case "UNK" -> "UNKNOWN";
+                default -> "ERROR";                                      // SYN, NIE, NSE, OTE: unsupported
+            };
+        }
+    }
+
+    static final List<Verifier> VERIFIERS = List.of(new SQLSolver(), new Spes(), new VeriEQL());
 
     // ---------------------------------------------------------------- running
     public static void main(String[] args) throws Exception {
-        if (args.length == 0) { System.out.println("Usage: java Evaluate.java <sqlsolver|spes|all|compare> [seconds] [reps] [first N]"); return; }
+        if (args.length == 0) { System.out.println("Usage: java Evaluate.java <sqlsolver|spes|verieql|all|compare> [seconds] [reps] [first N]"); return; }
         if (args[0].equals("compare")) { Compare.run(); return; }
         int seconds = args.length > 1 ? Integer.parseInt(args[1]) : 60;
         int reps = args.length > 2 ? Integer.parseInt(args[2]) : 3;
@@ -159,19 +221,30 @@ public class Evaluate {
 
     static void runBenchmark(Verifier v, String bench, List<Path[]> pairs, int rep, int seconds, int limit) throws Exception {
         int n = limit > 0 ? Math.min(limit, pairs.size()) : pairs.size();
-        StringBuilder tsv = new StringBuilder("id\tverdict\tseconds\n");
+        String[] rows = new String[n];
         Map<String, Integer> counts = new TreeMap<>();
-        for (int i = 0; i < n; i++) {
+        List<Integer> order = new ArrayList<>();
+        for (int i = 0; i < n; i++) order.add(i);
+        Collections.shuffle(order, new Random(rep));          // a different, reproducible order per repetition
+        int done = 0;
+        for (int i : order) {
             Path tmp = Files.createTempDirectory("qev");
             long start = System.nanoTime();
             String verdict = v.run(pairs.get(i), tmp, seconds);
             double elapsed = (System.nanoTime() - start) / 1e9;
             if (verdict == null) verdict = "LIMIT";
+            if (verdict.equals("ERROR") && Files.exists(tmp.resolve("log.txt"))) {   // keep the log, to see why
+                Files.createDirectories(RESULTS.resolve("logs"));
+                Files.copy(tmp.resolve("log.txt"), RESULTS.resolve(String.format("logs/%s_%s_%03d.txt", v.name(), bench, i)),
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
             deleteFolder(tmp);
-            tsv.append(String.format("%s_%03d\t%s\t%.3f%n", bench, i, verdict, elapsed));
+            rows[i] = String.format(Locale.ROOT, "%s_%03d\t%s\t%.3f%n", bench, i, verdict, elapsed);
             counts.merge(verdict, 1, Integer::sum);
-            System.out.printf("\r%s %s rep %d: %d/%d %s   ", v.name(), bench, rep, i + 1, n, counts);
+            System.out.printf("\r%s %s rep %d: %d/%d %s   ", v.name(), bench, rep, ++done, n, counts);
         }
+        StringBuilder tsv = new StringBuilder("id\tverdict\tseconds\n");
+        for (String r : rows) tsv.append(r);            // written in ID order
         Path out = RESULTS.resolve(v.name() + "_" + bench + "_rep" + rep + ".tsv");
         Files.writeString(out, tsv.toString());
         System.out.printf("%n  -> %s%n", out);
@@ -273,12 +346,16 @@ public class Evaluate {
             Files.writeString(RESULTS.resolve("summary_shared.csv"), csv);
             Files.writeString(RESULTS.resolve("summary_native.csv"),
                     "verifier,benchmark,EQ,NEQ,UNKNOWN,TIMEOUT,ERROR\n" + String.join("\n", nativeRows) + "\n");
-            Files.writeString(RESULTS.resolve("eval_charts.tex"), charts(answeredTimes, byTool.firstEntry().getValue().get(1).size()));
+            int nPairs = 0;
+            for (var reps : byTool.values()) nPairs = Math.max(nPairs, reps.firstEntry().getValue().size());
+            Files.writeString(RESULTS.resolve("eval_charts.tex"), charts(answeredTimes, nPairs));
+            Files.writeString(RESULTS.resolve("eval_charts_preview.svg"), Svg.charts(answeredTimes, nPairs));
 
             System.out.println("Shared benchmark (" + SHARED + "):\n" + csv);
             System.out.println("Each verifier's own benchmarks:\n" + Files.readString(RESULTS.resolve("summary_native.csv")));
             System.out.println("% LaTeX rows: Verifier & EQ & NEQ & Unknown & Timeout & Error & median s\n" + latex);
             System.out.println("Charts for the paper: results/eval_charts.tex  (needs \\usepgfplotslibrary{statistics})");
+            System.out.println("Preview to look at now: results/eval_charts_preview.svg  (click it in the file list)");
         }
 
         static String norm(String v) {
@@ -334,6 +411,94 @@ public class Evaluate {
             }
             t.append("\\end{axis}\n\\end{tikzpicture}\n");
             return t.toString();
+        }
+    }
+
+    // ---------------------------------------------------------------- preview image
+    /** The same two charts as a plain SVG image, to look at in the codespace (the paper uses the .tex version). */
+    static class Svg {
+        static final Map<String, String> HEX = Map.of("sqlsolver", "#006d6d", "spes", "#5fb3b3", "qed", "#2a9d9d",
+                "verieql", "#6a1b6a", "testing", "#b067b0");
+        static final int W = 420, H = 300, L = 60, R = 15, T = 20, B = 50;   // one panel; margins
+
+        static String charts(Map<String, List<Double>> times, int nPairs) {
+            List<String> names = new ArrayList<>();
+            double lo = Double.MAX_VALUE, hi = 0; int most = 1;
+            for (var e : times.entrySet()) {
+                if (e.getValue().isEmpty()) continue;
+                names.add(e.getKey());
+                for (double x : e.getValue()) { lo = Math.min(lo, Math.max(x, 0.001)); hi = Math.max(hi, x); }
+                most = Math.max(most, e.getValue().size());
+            }
+            if (names.isEmpty()) return "<svg xmlns='http://www.w3.org/2000/svg'><text x='10' y='20'>No answered pairs yet</text></svg>";
+            double y0 = Math.floor(Math.log10(lo)), y1 = Math.max(Math.ceil(Math.log10(hi)), y0 + 1);
+            StringBuilder s = new StringBuilder(String.format(Locale.ROOT,
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' font-family='serif' font-size='12'>%n" +
+                    "<rect width='100%%' height='100%%' fill='white'/>%n", 2 * W, H));
+            // left panel: cactus plot
+            axes(s, 0, y0, y1, "Pairs answered (of " + nPairs + ")", "Time per pair (s)");
+            int xmax = most;
+            for (int k = 0; k <= 4; k++) {
+                int v = (int) Math.round(xmax * k / 4.0);
+                double x = L + (W - L - R) * v / (double) xmax;
+                s.append(String.format(Locale.ROOT, "<text x='%.1f' y='%d' text-anchor='middle'>%d</text>%n", x, H - B + 16, v));
+            }
+            int li = 0;
+            for (String n : names) {
+                List<Double> v = new ArrayList<>(times.get(n)); Collections.sort(v);
+                StringBuilder pts = new StringBuilder();
+                for (int i = 0; i < v.size(); i++) {
+                    double x = L + (W - L - R) * (i + 1) / (double) xmax, y = ypos(v.get(i), y0, y1);
+                    pts.append(String.format(Locale.ROOT, "%.1f,%.1f ", x, y));
+                    s.append(String.format(Locale.ROOT, "<circle cx='%.1f' cy='%.1f' r='2' fill='%s'/>%n", x, y, HEX.getOrDefault(n, "black")));
+                }
+                s.append(String.format("<polyline points='%s' fill='none' stroke='%s' stroke-width='2'/>%n", pts, HEX.getOrDefault(n, "black")));
+                s.append(String.format(Locale.ROOT, "<rect x='%d' y='%d' width='14' height='4' fill='%s'/><text x='%d' y='%d'>%s</text>%n",
+                        L + 10, T + 12 + 16 * li, HEX.getOrDefault(n, "black"), L + 30, T + 17 + 16 * li, Compare.LABEL.getOrDefault(n, n)));
+                li++;
+            }
+            // right panel: box plot
+            s.append(String.format("<g transform='translate(%d,0)'>%n", W));
+            axes(s, 0, y0, y1, "", "Time per answered pair (s)");
+            double slot = (W - L - R) / (double) names.size();
+            for (int i = 0; i < names.size(); i++) {
+                List<Double> v = times.get(names.get(i));
+                double cx = L + slot * (i + 0.5), w = Math.min(50, slot * 0.5);
+                double q1 = ypos(Compare.quantile(v, 0.25), y0, y1), q3 = ypos(Compare.quantile(v, 0.75), y0, y1);
+                double md = ypos(Compare.quantile(v, 0.5), y0, y1);
+                double mn = ypos(Collections.min(v), y0, y1), mx = ypos(Collections.max(v), y0, y1);
+                String c = HEX.getOrDefault(names.get(i), "gray");
+                s.append(String.format(Locale.ROOT,
+                        "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black'/>%n" +
+                        "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black'/><line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black'/>%n" +
+                        "<rect x='%.1f' y='%.1f' width='%.1f' height='%.1f' fill='%s' fill-opacity='0.8' stroke='black'/>%n" +
+                        "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black' stroke-width='2'/>%n" +
+                        "<text x='%.1f' y='%d' text-anchor='middle'>%s</text>%n",
+                        cx, mn, cx, mx, cx - w / 4, mn, cx + w / 4, mn, cx - w / 4, mx, cx + w / 4, mx,
+                        cx - w / 2, q3, w, Math.max(q1 - q3, 1), c, cx - w / 2, md, cx + w / 2, md,
+                        cx, H - B + 16, Compare.LABEL.getOrDefault(names.get(i), names.get(i))));
+            }
+            s.append("</g>\n</svg>\n");
+            return s.toString();
+        }
+
+        static double ypos(double v, double y0, double y1) {
+            double lv = Math.log10(Math.max(v, 0.001));
+            return H - B - (H - B - T) * (lv - y0) / (y1 - y0);
+        }
+
+        /** Frame, log-scale y ticks (with plain numbers) and axis titles of one panel. */
+        static void axes(StringBuilder s, int dx, double y0, double y1, String xlabel, String ylabel) {
+            s.append(String.format("<rect x='%d' y='%d' width='%d' height='%d' fill='none' stroke='black'/>%n", L, T, W - L - R, H - B - T));
+            for (int e = (int) y0; e <= (int) y1; e++) {
+                double v = Math.pow(10, e), y = ypos(v, y0, y1);
+                String lbl = e >= 0 ? String.format("%d", (long) v) : String.format(Locale.ROOT, "%." + (-e) + "f", v);
+                s.append(String.format(Locale.ROOT, "<line x1='%d' y1='%.1f' x2='%d' y2='%.1f' stroke='#ddd'/>" +
+                        "<text x='%d' y='%.1f' text-anchor='end'>%s</text>%n", L, y, W - R, y, L - 5, y + 4, lbl));
+            }
+            s.append(String.format("<text x='%d' y='%d' text-anchor='middle'>%s</text>%n", (L + W - R) / 2, H - 12, xlabel));
+            s.append(String.format("<text x='15' y='%d' text-anchor='middle' transform='rotate(-90 15 %d)'>%s</text>%n",
+                    (T + H - B) / 2, (T + H - B) / 2, ylabel));
         }
     }
 }

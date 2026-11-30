@@ -1,0 +1,4 @@
+native_calcite397, native_literature and native_leetcode400 come from VeriEQL's artifact
+(https://github.com/VeriEQL/VeriEQL), released under CC BY-NC-SA 4.0. native_leetcode400 is a
+fixed random sample (seed 2026) of 400 of its 23,994 LeetCode pairs. calcite232 is the shared
+benchmark (the original Calcite suite) converted to VeriEQL's input format.
