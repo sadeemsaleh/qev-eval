@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# NOTE: this is the slowest setup step (it compiles QED's prover in Rust): expect 10-20 minutes.
 # QED = a parser (Java, SQL -> JSON) plus a prover (Rust), at the pinned commits.
 #  - The prover is built with stable Rust; it needs libclang and the Z3 headers to build,
 #    and the z3 and cvc5 executables at run time (we use Z3 4.12.2 and cvc5 1.2.0).
@@ -32,7 +33,9 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # prover
 rm -rf tools/qed-prover
 git clone -q https://github.com/qed-solver/prover.git tools/qed-prover
-(cd tools/qed-prover && git checkout -q 3b726208be843d59064c06d4c4353e783357dc33 && cargo build -q --release)
+# QED's code still has "#![feature(...)]" lines from 2023, for features that are standard Rust today;
+# RUSTC_BOOTSTRAP=1 lets the stable compiler accept those lines (QED's code is not changed).
+(cd tools/qed-prover && git checkout -q 3b726208be843d59064c06d4c4353e783357dc33 && RUSTC_BOOTSTRAP=1 cargo build -q --release)
 ls tools/qed-prover/target/release/qed-prover
 
 # parser (Java 21)

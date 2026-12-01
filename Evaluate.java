@@ -604,7 +604,7 @@ public class Evaluate {
             double lo = Double.MAX_VALUE, hi = 0;
             for (var ft : featureTimes.values()) for (var xs : ft) for (double x : xs) { lo = Math.min(lo, x); hi = Math.max(hi, x); }
             if (hi <= 0) return null;
-            int e0 = (int) Math.floor(Math.log10(Math.max(lo, 0.01)) - 0.3), e1 = Math.max((int) Math.ceil(Math.log10(hi)), e0 + 1);
+            int e0 = (int) Math.floor(Math.log10(Math.max(lo, 0.01)) - 0.05), e1 = Math.max((int) Math.ceil(Math.log10(hi) - 0.05), e0 + 1);
             return new int[]{e0, e1};
         }
 
@@ -706,7 +706,7 @@ public class Evaluate {
 
         // ---------- SVG, to look at in the codespace
         String svg() {
-            int W = 900, H = 600;
+            int W = 900, H = 640;
             StringBuilder s = new StringBuilder(String.format(
                     "<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' font-family='serif' font-size='12'>%n" +
                     "<rect width='100%%' height='100%%' fill='white'/>%n", W, H));
@@ -770,24 +770,25 @@ public class Evaluate {
                 lx += 30 + (int) (label(tools.get(i)).length() * 6.2);
             }
             // (c) candlesticks: time per answered pair, by SQL feature (log scale)
-            int cy = 345, ch = 200;
-            s.append(text(bx + bw / 2, cy - 10, "(c) Time per answered pair, by SQL feature", "middle", 13));
-            s.append(String.format("<rect x='%d' y='%d' width='%d' height='%d' fill='none' stroke='black'/>%n", bx, cy, bw, ch));
+            int cy = 345, ch = 230, cbx = 120, cbw = 750;
+            double cslot = cbw / (double) Compare.FEATURES.length, cbarW = Math.min(26, cslot * 0.8 / Math.max(tools.size(), 1));
+            s.append(text(cbx + cbw / 2, cy - 10, "(c) Time per answered pair, by SQL feature", "middle", 13));
+            s.append(String.format("<rect x='%d' y='%d' width='%d' height='%d' fill='none' stroke='black'/>%n", cbx, cy, cbw, ch));
             int[] dec = decades();
             if (dec != null) {
                 double e0 = dec[0], e1 = dec[1];
                 for (int e = dec[0]; e <= dec[1]; e++) {
                     double y = cy + ch - ch * (e - e0) / (e1 - e0);
-                    s.append(String.format(Locale.ROOT, "<line x1='%d' y1='%.1f' x2='%d' y2='%.1f' stroke='#eee'/>%n", bx, y, bx + bw, y));
-                    s.append(text(bx - 5, (int) y + 4, decadeLabel(e), "end", 10));
+                    s.append(String.format(Locale.ROOT, "<line x1='%d' y1='%.1f' x2='%d' y2='%.1f' stroke='#eee'/>%n", cbx, y, cbx + cbw, y));
+                    s.append(text(cbx - 5, (int) y + 4, decadeLabel(e), "end", 10));
                 }
                 java.util.function.DoubleUnaryOperator ypos = v -> cy + ch - ch * (Math.log10(Math.max(v, Math.pow(10, e0))) - e0) / (e1 - e0);
                 for (int f = 0; f < Compare.FEATURES.length; f++) {
-                    double cx = bx + slot * (f + 0.5);
+                    double cx = cbx + cslot * (f + 0.5);
                     for (int i = 0; i < tools.size(); i++) {
                         List<Double> xs = featureTimes.get(tools.get(i)).get(f);
                         if (xs.isEmpty()) continue;
-                        double x = cx + (i - tools.size() / 2.0) * barW, mid = x + (barW - 1) / 2;
+                        double x = cx + (i - tools.size() / 2.0) * cbarW, mid = x + (cbarW - 1) / 2;
                         double mn = ypos.applyAsDouble(Collections.min(xs)), mx = ypos.applyAsDouble(Collections.max(xs));
                         double q1 = ypos.applyAsDouble(Compare.quantile(xs, 0.25)), q3 = ypos.applyAsDouble(Compare.quantile(xs, 0.75));
                         double md = ypos.applyAsDouble(Compare.quantile(xs, 0.5));
@@ -795,14 +796,20 @@ public class Evaluate {
                                 "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black'/>%n"
                                 + "<rect x='%.1f' y='%.1f' width='%.1f' height='%.1f' fill='#%s' stroke='black' stroke-width='0.5'/>%n"
                                 + "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black' stroke-width='1.5'/>%n",
-                                mid, mn, mid, mx, x, q3, barW - 1, Math.max(q1 - q3, 1), Compare.HEX.getOrDefault(tools.get(i), "555555"),
-                                x, md, x + barW - 1, md));
+                                mid, mn, mid, mx, x, q3, cbarW - 1, Math.max(q1 - q3, 1), Compare.HEX.getOrDefault(tools.get(i), "555555"),
+                                x, md, x + cbarW - 1, md));
                     }
                     s.append(text((int) cx, cy + ch + 15, Compare.FEATURES[f], "middle", 11));
                 }
             }
+            int clx = cbx;
+            for (String tool : tools) {
+                s.append(String.format("<rect x='%d' y='%d' width='12' height='10' fill='#%s'/>%n", clx, cy + ch + 28, Compare.HEX.getOrDefault(tool, "555555")));
+                s.append(text(clx + 16, cy + ch + 37, label(tool), "start", 11));
+                clx += 30 + (int) (label(tool).length() * 6.2);
+            }
             s.append(String.format("<text x='%d' y='%d' text-anchor='middle' transform='rotate(-90 %d %d)'>Time (s)</text>%n",
-                    bx - 32, cy + ch / 2, bx - 32, cy + ch / 2));
+                    cbx - 40, cy + ch / 2, cbx - 40, cy + ch / 2));
             return s.append("</svg>\n").toString();
         }
 

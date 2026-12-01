@@ -28,7 +28,7 @@ The testing baseline (`testing/difftest.py`) runs both queries on up to 500 rand
 
 ## Steps
 
-1. **Create the codespace.** Click **Code → Codespaces → Create codespace**. The setup installs Java 17 and 11, Maven and Python, then downloads and builds each verifier. It takes about 10 minutes. When it finishes, `setup.log` contains `SQLSolver: OK`, `SPES: OK`, `VeriEQL: OK`, `Testing: OK` and `QED: OK`. A failed verifier can be rebuilt alone with `bash setup/sqlsolver.sh`, `bash setup/spes.sh`, `bash setup/verieql.sh`, `bash setup/testing.sh` or `bash setup/qed.sh`.
+1. **Create the codespace.** Click **Code → Codespaces → Create codespace**. The setup installs Java 17 and 11, Maven and Python, then downloads and builds each verifier. It builds QED **last**, and QED is the slow step: its prover is compiled in Rust, which takes **10–20 minutes**. **Wait** until the terminal prints `QED: OK` (about 20–30 minutes in total) before running anything. When it finishes, `setup.log` contains `SQLSolver: OK`, `SPES: OK`, `VeriEQL: OK`, `Testing: OK` and `QED: OK`. A failed verifier can be rebuilt alone with `bash setup/sqlsolver.sh`, `bash setup/spes.sh`, `bash setup/verieql.sh`, `bash setup/testing.sh` or `bash setup/qed.sh`.
 
 2. **Quick test of each verifier** (about 1 minute each). The arguments mean 5 s per pair, 1 repetition, and the first 3 pairs:
    ```
