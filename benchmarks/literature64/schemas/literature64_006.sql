@@ -1,0 +1,10 @@
+CREATE TABLE PAYROLL (
+    SSNO int,
+    DEPTNO int
+);
+
+CREATE TABLE APPLICANT (
+    SSNO int,
+    JOBTITILE int,
+    OFFICENO int
+);

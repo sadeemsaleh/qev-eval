@@ -1,0 +1,13 @@
+CREATE TABLE X (
+    A int,
+    K int
+);
+
+CREATE TABLE Y (
+    A int,
+    K int
+);
+
+SELECT X.A AS A FROM X X, Y Y WHERE X.K = Y.K;
+
+SELECT X1.A AS X1A FROM (SELECT X.A AS A, X.K AS K FROM X X) X1, Y Y WHERE X1.K = Y.K;

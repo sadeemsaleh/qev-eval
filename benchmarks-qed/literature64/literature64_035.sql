@@ -1,0 +1,11 @@
+CREATE TABLE R1 (
+    X int
+);
+
+CREATE TABLE R2 (
+    X int
+);
+
+SELECT * FROM R1 X, (SELECT * FROM R2 Y WHERE B(Y)) Z;
+
+SELECT * FROM R1 X, R2 Y WHERE B(Y);

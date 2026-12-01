@@ -1,0 +1,9 @@
+CREATE TABLE R (
+    A1 int,
+    A2 int,
+    A3 int
+);
+
+SELECT DISTINCT * FROM R X WHERE X.A1 = X.A2 AND X.A2 = X.A3;
+
+SELECT DISTINCT * FROM R X WHERE X.A1 = X.A2 AND X.A1 = X.A3;

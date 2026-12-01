@@ -1,0 +1,15 @@
+CREATE TABLE R1 (
+    X int
+);
+
+CREATE TABLE R2 (
+    X int
+);
+
+CREATE TABLE R3 (
+    X int
+);
+
+SELECT * FROM R1 X, (R2 UNION ALL R3) Y;
+
+(SELECT * FROM R1 X, R2 Y) UNION ALL (SELECT * FROM R1 X, R3 Y);

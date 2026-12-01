@@ -1,0 +1,9 @@
+CREATE TABLE A (
+    X int,
+    YA int,
+    YX varchar(255)
+);
+
+SELECT X.X AS AX FROM A X WHERE X.YX = 'HELLO';
+
+SELECT X.X AS AX FROM A X WHERE X.YX = 'HELLO HI';

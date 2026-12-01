@@ -1,0 +1,11 @@
+CREATE TABLE A (
+    X int
+);
+
+CREATE TABLE B (
+    X int
+);
+
+SELECT * FROM A X, (SELECT * FROM B Y WHERE B0(Y)) Z WHERE B1(X, Z);
+
+SELECT * FROM A X, B Y WHERE B1(X, Y) AND B0(Y);

@@ -1,0 +1,11 @@
+CREATE TABLE R (
+    X int
+);
+
+CREATE TABLE S (
+    X int
+);
+
+SELECT * FROM (R UNION ALL S) X;
+
+(SELECT * FROM R X) UNION ALL (SELECT * FROM S Y);

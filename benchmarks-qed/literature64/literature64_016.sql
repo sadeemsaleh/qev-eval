@@ -1,0 +1,12 @@
+CREATE TABLE R1 (
+    X int,
+    Y int
+);
+
+CREATE TABLE R2 (
+    Y int
+);
+
+SELECT DISTINCT X.X AS X FROM R1 X, R2 Y WHERE X.Y = Y.Y AND X.X = 1;
+
+SELECT DISTINCT X.X AS X FROM R1 X, R1 Y, R2 Z WHERE X.X = Y.X AND X.Y = Z.Y AND X.X = 1;

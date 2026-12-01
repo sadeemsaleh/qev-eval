@@ -1,0 +1,13 @@
+CREATE TABLE A (
+    A1 int,
+    A2 int
+);
+
+CREATE TABLE B (
+    B1 int,
+    B2 int
+);
+
+SELECT X.A1 AS A1, X.A2 AS A2, Y.B1 AS B1, Y.B2 AS B2 FROM A X, B Y WHERE X.A1 = Y.B1;
+
+SELECT Y.A1 AS A1, Y.A2 AS A2, X.B1 AS B1, X.B2 AS B2 FROM B X, A Y WHERE Y.A1 = X.B1;

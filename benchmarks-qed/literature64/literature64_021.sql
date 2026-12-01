@@ -1,0 +1,8 @@
+CREATE TABLE R (
+    A int,
+    B int
+);
+
+SELECT X.A, SUM(X.A + X.B) FROM R X GROUP BY X.A;
+
+SELECT Y.A, SUM(Y.A + Y.B) FROM R Y GROUP BY Y.A;

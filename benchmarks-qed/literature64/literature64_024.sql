@@ -1,0 +1,8 @@
+CREATE TABLE R (
+    A int,
+    B int
+);
+
+SELECT COUNT(*) AS A FROM R X;
+
+SELECT COUNT(Y.B) FROM R Y;

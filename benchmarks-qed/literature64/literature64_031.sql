@@ -1,0 +1,13 @@
+CREATE TABLE R1 (
+    A int,
+    B int
+);
+
+CREATE TABLE R2 (
+    A int,
+    B int
+);
+
+SELECT X.B AS XB, Y.B AS YB FROM R1 X, R2 Y;
+
+SELECT X1.XB AS XB, Y1.YB AS YB FROM (SELECT X.B AS XB FROM R1 X) X1, (SELECT Y.B AS YB FROM R2 Y) Y1;

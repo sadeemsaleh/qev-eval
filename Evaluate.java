@@ -11,13 +11,18 @@ import java.util.concurrent.TimeUnit;
  * times for timing; each verifier's own benchmarks are run once.
  *
  * Usage (from the repository folder):
- *   java Evaluate.java <verifier> [seconds] [repetitions] [first N pairs]   run one verifier
- *   java Evaluate.java all        [seconds] [repetitions]                   run every verifier
- *   java Evaluate.java compare                                              tables and charts
+ *   java Evaluate.java <verifier> [seconds] [run] [first N pairs] [--hours H]   run one verifier
+ *   java Evaluate.java all        [seconds] [run]                 [--hours H]   run every verifier
+ *   java Evaluate.java compare                                                  tables and charts
  * Verifiers: sqlsolver, qed, spes, verieql, testing
- * In every repetition the pairs run in a different random order (seed = repetition number), so that
- * the order cannot bias the times; each pair keeps its fixed ID, and results are written in ID order.
- * Defaults: 60 seconds per pair, 3 repetitions of calcite232, all pairs.
+ * One command does ONE run. Run 1 covers the shared benchmarks and each verifier's own suites; runs 2
+ * and 3 (e.g. on later days) repeat only the shared benchmarks. "compare" combines all runs found in
+ * results/: verdicts from run 1, the time of a pair is its median over the runs.
+ * In every run the pairs go in a different random order (seed = run number), so that the order cannot
+ * bias the times; each pair keeps its fixed ID, and results are written in ID order.
+ * Resumable: every finished pair is saved at once, so if the codespace stops (or --hours is reached),
+ * repeating the same command continues where it stopped. Finished benchmarks are skipped.
+ * Defaults: 60 seconds per pair, run 1, all pairs, no hour limit.
  * Example quick test: java Evaluate.java spes 5 1 3
  *
  * Output: results/<verifier>_<benchmark>_rep<k>.tsv with columns id, verdict, seconds.
@@ -28,7 +33,8 @@ public class Evaluate {
 
     static final Path TOOLS = Paths.get("tools").toAbsolutePath();
     static final Path RESULTS = Paths.get("results");
-    static final String SHARED = "calcite232";
+    /** The shared benchmarks: every verifier runs them (SPES only calcite232), REPS times, for timing and comparison. */
+    static final List<String> SHARED = List.of("calcite232", "spark127", "literature64");
 
     /** How to run one verifier on one pair. */
     interface Verifier {
@@ -47,7 +53,10 @@ public class Evaluate {
 
         public Map<String, List<Path[]>> benchmarks() throws IOException {
             Map<String, List<Path[]>> out = new LinkedHashMap<>();
-            for (Path dir : sortedDirs(Paths.get("benchmarks"))) {
+            List<Path> dirs = new ArrayList<>(sortedDirs(Paths.get("benchmarks")));
+            dirs.sort(Comparator.comparing((Path d) -> SHARED.contains(d.getFileName().toString()) ? SHARED.indexOf(d.getFileName().toString()) : 99)
+                    .thenComparing(Path::toString));
+            for (Path dir : dirs) {
                 List<String> q1 = Files.readAllLines(dir.resolve("sql1.sql"));
                 List<String> q2 = Files.readAllLines(dir.resolve("sql2.sql"));
                 List<Path[]> pairs = new ArrayList<>();
@@ -69,11 +78,17 @@ public class Evaluate {
             ProcessBuilder pb = new ProcessBuilder("java",
                     "-Djava.library.path=" + home.resolve("lib"), "-jar", jar().toString(),
                     "-sql1=" + tmp.resolve("a.sql"), "-sql2=" + tmp.resolve("b.sql"),
-                    "-schema=" + dir.resolve("schema.sql").toAbsolutePath(), "-output=" + res)
+                    "-schema=" + schemaOf(dir, line).toAbsolutePath(), "-output=" + res)
                     .directory(home.toFile());
             pb.environment().put("LD_LIBRARY_PATH", home.resolve("lib").toString());
             if (!runWithLimit(pb, tmp, seconds)) return null;
             return Files.exists(res) && Files.size(res) > 0 ? Files.readAllLines(res).get(0).trim() : "ERROR";
+        }
+
+        /** The schema of a pair: schemas/<benchmark>_NNN.sql if the benchmark has one schema per pair, else schema.sql. */
+        static Path schemaOf(Path dir, int line) {
+            Path own = dir.resolve(String.format("schemas/%s_%03d.sql", dir.getFileName(), line));
+            return Files.exists(own) ? own : dir.resolve("schema.sql");
         }
 
         Path jar() throws IOException {
@@ -101,10 +116,10 @@ public class Evaluate {
         public Map<String, List<Path[]>> benchmarks() throws IOException {
             Map<String, List<Path[]>> out = new LinkedHashMap<>();
             List<Path[]> pairs = new ArrayList<>();
-            try (var f = Files.list(Paths.get("benchmarks-spes", SHARED))) {
+            try (var f = Files.list(Paths.get("benchmarks-spes", "calcite232"))) {
                 f.sorted().forEach(p -> pairs.add(new Path[]{p.toAbsolutePath()}));
             }
-            out.put(SHARED, pairs);
+            out.put("calcite232", pairs);
             return out;
         }
 
@@ -163,7 +178,7 @@ public class Evaluate {
             }
             // the shared benchmark first, as for the other verifiers
             Map<String, List<Path[]>> ordered = new LinkedHashMap<>();
-            if (out.containsKey(SHARED)) ordered.put(SHARED, out.remove(SHARED));
+            for (String b : SHARED) if (out.containsKey(b)) ordered.put(b, out.remove(b));
             ordered.putAll(out);
             return ordered;
         }
@@ -248,8 +263,10 @@ public class Evaluate {
 
         public Map<String, List<Path[]>> benchmarks() throws IOException {
             Map<String, List<Path[]>> out = new LinkedHashMap<>();
-            Path shared = Paths.get("benchmarks-qed", SHARED);
-            if (Files.isDirectory(shared)) out.put(SHARED, files(shared, ".sql"));
+            for (String b : SHARED) {
+                Path shared = Paths.get("benchmarks-qed", b);
+                if (Files.isDirectory(shared)) out.put(b, files(shared, ".sql"));
+            }
             Path own = TOOLS.resolve("qed-prover/tests/calcite");
             if (Files.isDirectory(own)) out.put("native_calcite444", files(own, ".json"));
             return out;
@@ -308,34 +325,64 @@ public class Evaluate {
 
     // ---------------------------------------------------------------- running
     public static void main(String[] args) throws Exception {
-        if (args.length == 0) { System.out.println("Usage: java Evaluate.java <sqlsolver|qed|spes|verieql|testing|all|compare> [seconds] [reps] [first N]"); return; }
-        if (args[0].equals("compare")) { Compare.run(); return; }
-        int seconds = args.length > 1 ? Integer.parseInt(args[1]) : 60;
-        int reps = args.length > 2 ? Integer.parseInt(args[2]) : 3;
-        int limit = args.length > 3 ? Integer.parseInt(args[3]) : 0;
+        List<String> a = new ArrayList<>(List.of(args));
+        double hours = 0;                                     // 0 = no limit
+        int h = a.indexOf("--hours");
+        if (h >= 0) { hours = Double.parseDouble(a.get(h + 1)); a.remove(h + 1); a.remove(h); }
+        if (a.isEmpty()) { System.out.println("Usage: java Evaluate.java <sqlsolver|qed|spes|verieql|testing|all|compare> [seconds] [run] [first N] [--hours H]"); return; }
+        if (a.get(0).equals("compare")) { Compare.run(); return; }
+        int seconds = a.size() > 1 ? Integer.parseInt(a.get(1)) : 60;
+        int run = a.size() > 2 ? Integer.parseInt(a.get(2)) : 1;
+        int limit = a.size() > 3 ? Integer.parseInt(a.get(3)) : 0;
+        deadline = hours > 0 ? System.nanoTime() + (long) (hours * 3600e9) : Long.MAX_VALUE;
         Files.createDirectories(RESULTS);
-        System.out.printf("Limit %d s per pair, %d repetition(s) of %s%s%n", seconds, reps, SHARED,
-                limit > 0 ? ", first " + limit + " pairs only" : "");
+        System.out.printf("Run %d: limit %d s per pair, shared benchmarks %s%s%s%s%n", run, seconds, SHARED,
+                run == 1 ? " and each verifier's own suites" : " only",
+                limit > 0 ? ", first " + limit + " pairs only" : "",
+                hours > 0 ? ", stopping after " + hours + " h" : "");
         for (Verifier v : VERIFIERS) {
-            if (!args[0].equals("all") && !args[0].equals(v.name())) continue;
+            if (!a.get(0).equals("all") && !a.get(0).equals(v.name())) continue;
             for (var e : v.benchmarks().entrySet()) {
-                int times = e.getKey().equals(SHARED) ? reps : 1;
-                for (int rep = 1; rep <= times; rep++) runBenchmark(v, e.getKey(), e.getValue(), rep, seconds, limit);
+                if (run > 1 && !SHARED.contains(e.getKey())) continue;   // own suites: run 1 only
+                if (!runBenchmark(v, e.getKey(), e.getValue(), run, seconds, limit)) {
+                    System.out.printf("%nStopped after %s h. Repeat the same command to continue.%n", hours);
+                    return;
+                }
             }
         }
         System.out.println("\nDone. Results are in the results/ folder.");
     }
 
-    static void runBenchmark(Verifier v, String bench, List<Path[]> pairs, int rep, int seconds, int limit) throws Exception {
+    static long deadline = Long.MAX_VALUE;
+
+    /** Runs one benchmark; returns false if it stopped at the hour limit (the finished pairs are kept). */
+    static boolean runBenchmark(Verifier v, String bench, List<Path[]> pairs, int rep, int seconds, int limit) throws Exception {
         int n = limit > 0 ? Math.min(limit, pairs.size()) : pairs.size();
+        Path out = RESULTS.resolve(v.name() + "_" + bench + "_rep" + rep + ".tsv");
+        Path partial = RESULTS.resolve(v.name() + "_" + bench + "_rep" + rep + ".partial");
+        if (Files.exists(out)) { System.out.printf("%s %s run %d: already done (%s)%n", v.name(), bench, rep, out); return true; }
         String[] rows = new String[n];
         Map<String, Integer> counts = new TreeMap<>();
         Map<String, Integer> reasons = new HashMap<>();          // why pairs ended in ERROR, shown on screen at the end
+        int done = 0;
+        if (Files.exists(partial)) {                             // continue an interrupted run
+            for (String line : Files.readAllLines(partial)) {
+                String[] f = line.split("\t");
+                if (f.length < 4) continue;                      // a line cut off when the codespace stopped
+                int i = Integer.parseInt(f[0]);
+                if (i >= n || rows[i] != null) continue;
+                rows[i] = f[1] + "\t" + f[2] + "\t" + f[3] + "\n";
+                counts.merge(f[2], 1, Integer::sum);
+                done++;
+            }
+            System.out.printf("%s %s run %d: continuing, %d/%d pairs already done%n", v.name(), bench, rep, done, n);
+        }
         List<Integer> order = new ArrayList<>();
         for (int i = 0; i < n; i++) order.add(i);
-        Collections.shuffle(order, new Random(rep));          // a different, reproducible order per repetition
-        int done = 0;
+        Collections.shuffle(order, new Random(rep));          // a different, reproducible order per run
         for (int i : order) {
+            if (rows[i] != null) continue;
+            if (System.nanoTime() > deadline) return false;
             Path tmp = Files.createTempDirectory("qev");
             long start = System.nanoTime();
             String verdict = v.run(pairs.get(i), tmp, seconds);
@@ -349,19 +396,21 @@ public class Evaluate {
             }
             deleteFolder(tmp);
             rows[i] = String.format(Locale.ROOT, "%s_%03d\t%s\t%.3f%n", bench, i, verdict, elapsed);
+            Files.writeString(partial, i + "\t" + rows[i], StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             counts.merge(verdict, 1, Integer::sum);
-            System.out.printf("\r%s %s rep %d: %d/%d %s   ", v.name(), bench, rep, ++done, n, counts);
+            System.out.printf("\r%s %s run %d: %d/%d %s   ", v.name(), bench, rep, ++done, n, counts);
         }
         StringBuilder tsv = new StringBuilder("id\tverdict\tseconds\n");
         for (String r : rows) tsv.append(r);            // written in ID order
-        Path out = RESULTS.resolve(v.name() + "_" + bench + "_rep" + rep + ".tsv");
         Files.writeString(out, tsv.toString());
+        Files.deleteIfExists(partial);
         System.out.printf("%n  -> %s%n", out);
         if (!reasons.isEmpty()) {
             System.out.println("  Why pairs ended in ERROR (most common first; full logs in results/logs/):");
             reasons.entrySet().stream().sorted((x, y) -> y.getValue() - x.getValue()).limit(3)
                     .forEach(e -> System.out.printf("    %3d x  %s%n", e.getValue(), e.getKey()));
         }
+        return true;
     }
 
     /** The most telling line of an error log: the first line that names an error or exception. */
@@ -405,25 +454,32 @@ public class Evaluate {
      *   results/summary_shared.csv   per verifier: verdict counts, median time of answered pairs,
      *                                total time, verdict changes between repetitions, run-to-run spread
      *   results/summary_native.csv   each verifier's own benchmarks (one run)
-     *   results/eval_charts.tex      the two charts for the paper (pgfplots):
-     *                                (a) the verdicts of each verifier on the shared benchmark,
-     *                                (b) the share of pairs each verifier answers definitely, by SQL feature
-     *   results/eval_charts_preview.svg  the same two charts as an image, to look at in the codespace
+     *   results/eval_<benchmark>_{verdicts,features,time}.tex  one chart each, for the paper (pgfplots):
+     *                                the verdicts of each verifier; the share of pairs each verifier answers
+     *                                definitely, by SQL feature; the time per answered pair (log scale)
+     *   results/eval_legend_{verdicts,verifiers}.tex  the legends, shared by the three benchmarks
+     *   results/eval_charts_<benchmark>_preview.svg  the charts as an image, to look at in the codespace
      */
     static class Compare {
-        /** One distinct color per verifier, the same in every chart. */
-        static final Map<String, String> HEX = Map.of("sqlsolver", "00796B", "qed", "1565C0", "spes", "E08A00",
-                "verieql", "7B1FA2", "testing", "C2185B");
+        /**
+         * One color per verifier, the same in every chart, following the paper's taxonomy: representation-based
+         * verifiers in shades of teal, search-based ones in shades of violet.
+         */
+        static final Map<String, String> HEX = Map.of("sqlsolver", "005F5F", "qed", "2A9D9D", "spes", "8ACFCB",
+                "verieql", "5B2A86", "testing", "B48FD3");
         /** Representation-based verifiers first, then search-based ones (the order of the taxonomy). */
         static final List<String> ORDER = List.of("sqlsolver", "qed", "spes", "verieql", "testing");
         /** Verifiers whose EQ is a proof; for the others EQ means "equivalent up to the bound" or "no difference found". */
         static final Set<String> PROVERS = Set.of("sqlsolver", "qed", "spes");
         static final String[] VERDICTS = {"Proved", "No counterexample found", "Refuted", "Unknown", "Timeout", "Unsupported"};
-        static final String[] VERDICT_HEX = {"2E7D32", "81C784", "C62828", "9E9E9E", "F9A825", "D7CCC8"};
+        /** Definite answers in color (proved dark blue, no counterexample light blue, refuted red), no answer in greys. */
+        static final String[] VERDICT_HEX = {"1F4E79", "9DC3E6", "C0504D", "6E6E6E", "A6A6A6", "DCDCDC"};
         /** SQL features used to group the pairs; a pair belongs to every feature it contains, or to SPJ if none. */
         static final String[] FEATURES = {"SPJ", "Aggregation", "Outer join", "Subquery", "Set operation"};
         /** The same names, wrapped for the narrow axes of the paper's figure. */
-        static final String[] FEATURES_TEX = {"SPJ", "Aggre-\\\\gation", "Outer\\\\join", "Sub-\\\\query", "Set\\\\operation"};
+        static final String[] FEATURES_TEX = {"SPJ", "Agg.", "Outer", "Subq.", "Set"};
+        /** Names of the shared benchmarks in the paper. */
+        static final Map<String, String> BENCH_TEX = Map.of("calcite232", "Calcite (232 pairs)", "spark127", "Spark SQL (127 pairs)", "literature64", "Literature (64 pairs)");
         static final java.util.regex.Pattern[] FEATURE_RE = {
                 null,
                 java.util.regex.Pattern.compile("\\bGROUP BY\\b|\\b(SUM|COUNT|AVG|MIN|MAX)\\s*\\("),
@@ -434,7 +490,9 @@ public class Evaluate {
                 "sqlsolver", "SQLSolver", "spes", "SPES", "qed", "QED", "verieql", "VeriEQL", "testing", "Testing (DuckDB)");
 
         static void run() throws Exception {
-            TreeMap<String, TreeMap<Integer, List<String[]>>> byTool = new TreeMap<>();   // tool -> rep -> rows
+            Map<String, TreeMap<String, TreeMap<Integer, List<String[]>>>> shared = new LinkedHashMap<>();   // benchmark -> tool -> rep -> rows
+            for (String b : SHARED) shared.put(b, new TreeMap<>());
+            Map<String, List<String[]>> nativeFirst = new HashMap<>();   // "tool/benchmark" -> rows of repetition 1
             List<String> nativeRows = new ArrayList<>();
             try (var f = Files.list(RESULTS)) {
                 for (Path p : f.sorted().toList()) {
@@ -443,14 +501,25 @@ public class Evaluate {
                     String tool = n.substring(0, n.indexOf('_'));
                     String bench = n.substring(n.indexOf('_') + 1, n.lastIndexOf("_rep"));
                     int rep = Integer.parseInt(n.substring(n.lastIndexOf("_rep") + 4, n.length() - 4));
-                    List<String[]> rows = Files.readAllLines(p).stream().skip(1).filter(s -> !s.isBlank())
-                            .map(s -> s.split("\t")).toList();
-                    if (bench.equals(SHARED)) byTool.computeIfAbsent(tool, k -> new TreeMap<>()).put(rep, rows);
-                    else if (rep == 1) nativeRows.add(tool + "," + bench + "," + counts(rows));
+                    List<String[]> rows = Files.readAllLines(p).stream().skip(1).filter(x -> !x.isBlank())
+                            .map(x -> x.split("\t")).toList();
+                    if (SHARED.contains(bench)) shared.get(bench).computeIfAbsent(tool, k -> new TreeMap<>()).put(rep, rows);
+                    else if (rep == 1) { nativeRows.add(tool + "," + bench + "," + counts(rows)); nativeFirst.put(tool + "/" + bench, rows); }
                 }
             }
-            if (byTool.isEmpty()) { System.out.println("No results for " + SHARED + " yet."); return; }
+            boolean any = false;
+            for (var e : shared.entrySet()) if (!e.getValue().isEmpty()) { any = true; analyze(e.getKey(), e.getValue()); }
+            if (!any) System.out.println("No results for the shared benchmarks yet.");
+            Files.writeString(RESULTS.resolve("summary_native.csv"),
+                    "verifier,benchmark,EQ,NEQ,UNKNOWN,TIMEOUT,ERROR\n" + String.join("\n", nativeRows) + "\n");
+            System.out.println("Each verifier's own benchmarks:\n" + Files.readString(RESULTS.resolve("summary_native.csv")));
+            conversionCheck(shared.get("calcite232"), nativeFirst);
+            System.out.println("Charts for the paper: results/eval_<benchmark>_{verdicts,features,time}.tex and results/eval_legend_*.tex  (needs \\usepackage{pgfplots} and \\usepgfplotslibrary{statistics})");
+            System.out.println("Previews to look at now: results/eval_charts_<benchmark>_preview.svg  (click them in the file list)");
+        }
 
+        /** Summary, conflicts and charts for one shared benchmark. */
+        static void analyze(String bench, TreeMap<String, TreeMap<Integer, List<String[]>>> byTool) throws Exception {
             StringBuilder csv = new StringBuilder("verifier,reps,EQ,NEQ,UNKNOWN,TIMEOUT,ERROR,median_s_answered,total_s,verdict_changes,median_spread_pct,max_spread_pct\n");
             StringBuilder latex = new StringBuilder();
             Map<String, List<String>> firstVerdicts = new HashMap<>();
@@ -482,31 +551,80 @@ public class Evaluate {
                 }
                 firstVerdicts.put(tool, first.stream().map(r -> norm(r[1])).toList());
                 medianTimes.put(tool, pairTimes);
-                String medA = answered.isEmpty() ? "" : String.format("%.2f", median(answered));
+                String medA = answered.isEmpty() ? "" : String.format(Locale.ROOT, "%.2f", median(answered));
                 csv.append(String.join(",", tool, "" + reps.size(), "" + c.getOrDefault("EQ", 0), "" + c.getOrDefault("NEQ", 0),
                         "" + c.getOrDefault("UNKNOWN", 0), "" + c.getOrDefault("TIMEOUT", 0), "" + c.getOrDefault("ERROR", 0),
-                        medA, String.format("%.1f", total), "" + changes,
-                        spreads.isEmpty() ? "" : String.format("%.1f", median(spreads)),
-                        spreads.isEmpty() ? "" : String.format("%.1f", Collections.max(spreads)))).append('\n');
+                        medA, String.format(Locale.ROOT, "%.1f", total), "" + changes,
+                        spreads.isEmpty() ? "" : String.format(Locale.ROOT, "%.1f", median(spreads)),
+                        spreads.isEmpty() ? "" : String.format(Locale.ROOT, "%.1f", Collections.max(spreads)))).append('\n');
                 latex.append(String.format("%s & %d & %d & %d & %d & %d & %s \\\\%n", LABEL.getOrDefault(tool, tool),
                         c.getOrDefault("EQ", 0), c.getOrDefault("NEQ", 0), c.getOrDefault("UNKNOWN", 0),
                         c.getOrDefault("TIMEOUT", 0), c.getOrDefault("ERROR", 0), medA.isEmpty() ? "--" : medA));
             }
-            Files.writeString(RESULTS.resolve("summary_shared.csv"), csv);
-            Files.writeString(RESULTS.resolve("summary_native.csv"),
-                    "verifier,benchmark,EQ,NEQ,UNKNOWN,TIMEOUT,ERROR\n" + String.join("\n", nativeRows) + "\n");
-            int conflicts = writeConflicts(firstVerdicts);
-            Chart chart = new Chart(firstVerdicts, medianTimes);
-            Files.writeString(RESULTS.resolve("eval_charts.tex"), chart.latex());
-            Files.writeString(RESULTS.resolve("eval_charts_preview.svg"), chart.svg());
-
-            System.out.println("Shared benchmark (" + SHARED + "):\n" + csv);
-            System.out.println("Each verifier's own benchmarks:\n" + Files.readString(RESULTS.resolve("summary_native.csv")));
+            Files.writeString(RESULTS.resolve("summary_" + bench + ".csv"), csv);
+            int conflicts = writeConflicts(bench, firstVerdicts);
+            Chart chart = new Chart(bench, firstVerdicts, medianTimes);
+            Files.writeString(RESULTS.resolve("eval_" + bench + "_verdicts.tex"), chart.latexVerdicts());
+            Files.writeString(RESULTS.resolve("eval_" + bench + "_features.tex"), chart.latexFeatures());
+            Files.writeString(RESULTS.resolve("eval_" + bench + "_time.tex"), chart.latexTime());
+            Files.writeString(RESULTS.resolve("eval_legend_verdicts.tex"), Chart.legendVerdicts());
+            Files.writeString(RESULTS.resolve("eval_legend_verifiers.tex"), Chart.legendVerifiers());
+            Files.writeString(RESULTS.resolve("eval_charts_" + bench + "_preview.svg"), chart.svg());
+            System.out.println("=== Shared benchmark " + bench + ":\n" + csv);
             System.out.println("% LaTeX rows: Verifier & EQ & NEQ & Unknown & Timeout & Error & median s\n" + latex);
             System.out.println(conflicts + " pair(s) where one verifier proved equivalence and another reported non-equivalence:"
-                    + " results/conflicts.csv (check each one by hand)");
-            System.out.println("Charts for the paper: results/eval_charts.tex  (needs \\usepackage{pgfplots} and \\usepgfplotslibrary{statistics})");
-            System.out.println("Preview to look at now: results/eval_charts_preview.svg  (click it in the file list)");
+                    + " results/conflicts_" + bench + ".csv (check each one by hand)\n");
+        }
+
+        /**
+         * Fairness check of our format conversions: where a pair of the shared Calcite benchmark is also in a
+         * verifier's own suite, compare the verifier's verdicts on the two versions. A pair it proves in its own
+         * version but not in ours may be our conversion's fault, not the verifier's; such pairs are listed in
+         * results/conversion_check.csv to be inspected before reporting. SQLSolver's own Calcite suite holds the
+         * same 232 pairs in the same order (rewritten by its authors); QED's own suite is matched by Calcite test name.
+         */
+        static void conversionCheck(Map<String, TreeMap<Integer, List<String[]>>> calcite, Map<String, List<String[]>> nativeFirst) throws IOException {
+            if (calcite == null) return;
+            List<String> names = Files.readAllLines(Paths.get("benchmarks", "calcite232", "names.txt"));
+            StringBuilder csv = new StringBuilder("verifier,shared_id,calcite_test,verdict_on_ours,verdict_on_own\n");
+            StringBuilder screen = new StringBuilder();
+            // SQLSolver: same order
+            if (calcite.containsKey("sqlsolver") && nativeFirst.containsKey("sqlsolver/native_calcite")) {
+                List<String[]> ours = calcite.get("sqlsolver").firstEntry().getValue(), own = nativeFirst.get("sqlsolver/native_calcite");
+                screen.append(compareVersions("sqlsolver", ours, i -> i < own.size() ? norm(own.get(i)[1]) : null, names, csv));
+            }
+            // QED: by Calcite test name
+            Path qedOwn = TOOLS.resolve("qed-prover/tests/calcite");
+            if (calcite.containsKey("qed") && nativeFirst.containsKey("qed/native_calcite444") && Files.isDirectory(qedOwn)) {
+                List<String> files;
+                try (var f = Files.list(qedOwn)) { files = f.map(p -> p.getFileName().toString()).filter(x -> x.endsWith(".json")).sorted().toList(); }
+                List<String[]> own = nativeFirst.get("qed/native_calcite444");
+                Map<String, String> byName = new HashMap<>();
+                for (int i = 0; i < Math.min(files.size(), own.size()); i++) byName.put(files.get(i).replace(".json", ""), norm(own.get(i)[1]));
+                List<String[]> ours = calcite.get("qed").firstEntry().getValue();
+                screen.append(compareVersions("qed", ours, i -> i < names.size() ? byName.get(names.get(i)) : null, names, csv));
+            }
+            Files.writeString(RESULTS.resolve("conversion_check.csv"), csv);
+            if (screen.length() > 0) System.out.println("Conversion check (calcite232 vs the verifier's own version of the same pairs):\n" + screen
+                    + "  Pairs proved only in the own version: results/conversion_check.csv (inspect them before reporting)\n");
+        }
+
+        static String compareVersions(String tool, List<String[]> ours, java.util.function.IntFunction<String> ownVerdict,
+                                      List<String> names, StringBuilder csv) {
+            int both = 0, same = 0, onlyOwn = 0;
+            for (int i = 0; i < ours.size(); i++) {
+                String own = ownVerdict.apply(i);
+                if (own == null) continue;
+                both++;
+                String o = norm(ours.get(i)[1]);
+                if (o.equals(own)) same++;
+                if (own.equals("EQ") && !o.equals("EQ")) {
+                    onlyOwn++;
+                    csv.append(String.join(",", tool, String.format("calcite232_%03d", i), i < names.size() ? names.get(i) : "", o, own)).append('\n');
+                }
+            }
+            return String.format("  %-10s %d pairs in both versions: same verdict on %d; proved in its own version but not in ours: %d%n",
+                    LABEL.getOrDefault(tool, tool), both, same, onlyOwn);
         }
 
         static String norm(String v) {
@@ -534,8 +652,8 @@ public class Evaluate {
          * equivalent and another reported them non-equivalent. Each is a soundness issue, a difference
          * in assumed semantics or constraints, or a wrong benchmark label, and should be checked by hand.
          */
-        static int writeConflicts(Map<String, List<String>> verdicts) throws IOException {
-            Path dir = Paths.get("benchmarks", SHARED);
+        static int writeConflicts(String bench, Map<String, List<String>> verdicts) throws IOException {
+            Path dir = Paths.get("benchmarks", bench);
             List<String> q1 = Files.readAllLines(dir.resolve("sql1.sql")), q2 = Files.readAllLines(dir.resolve("sql2.sql"));
             List<String> tools = new ArrayList<>();
             for (String t : ORDER) if (verdicts.containsKey(t)) tools.add(t);
@@ -551,17 +669,17 @@ public class Evaluate {
                 }
                 if (!(proved && refuted)) continue;
                 n++;
-                csv.append(String.format("%s_%03d", SHARED, i));
+                csv.append(String.format("%s_%03d", bench, i));
                 for (String t : tools) csv.append(',').append(i < verdicts.get(t).size() ? verdicts.get(t).get(i) : "");
                 csv.append(",\"").append(q1.get(i).replace("\"", "\"\"")).append("\",\"").append(q2.get(i).replace("\"", "\"\"")).append("\"\n");
             }
-            Files.writeString(RESULTS.resolve("conflicts.csv"), csv);
+            Files.writeString(RESULTS.resolve("conflicts_" + bench + ".csv"), csv);
             return n;
         }
 
         /** Which features a pair of the shared benchmark contains (from the text of both queries). */
-        static List<Set<Integer>> features() throws IOException {
-            Path dir = Paths.get("benchmarks", SHARED);
+        static List<Set<Integer>> features(String bench) throws IOException {
+            Path dir = Paths.get("benchmarks", bench);
             List<String> q1 = Files.readAllLines(dir.resolve("sql1.sql")), q2 = Files.readAllLines(dir.resolve("sql2.sql"));
             List<Set<Integer>> out = new ArrayList<>();
             for (int i = 0; i < Math.min(q1.size(), q2.size()); i++) {
@@ -586,8 +704,11 @@ public class Evaluate {
         final Map<String, List<List<Double>>> featureTimes = new LinkedHashMap<>();  // tool -> per feature: times of the answered pairs
         int nPairs;
 
-        Chart(Map<String, List<String>> verdicts, Map<String, List<Double>> times) throws IOException {
-            List<Set<Integer>> feats = Compare.features();
+        final String bench;
+
+        Chart(String bench, Map<String, List<String>> verdicts, Map<String, List<Double>> times) throws IOException {
+            this.bench = bench;
+            List<Set<Integer>> feats = Compare.features(bench);
             for (String t : Compare.ORDER) if (verdicts.containsKey(t)) tools.add(t);
             for (String t : verdicts.keySet()) if (!tools.contains(t)) tools.add(t);
             for (String t : tools) {
@@ -644,7 +765,7 @@ public class Evaluate {
         static List<Double> timeTicks(double a, double b) {
             List<Double> ticks = new ArrayList<>();
             for (int e = (int) Math.floor(a) - 1; e <= (int) Math.ceil(b); e++)
-                for (int m : new int[]{1, 2, 5}) {
+                for (int m : b - a > 2 ? new int[]{1} : new int[]{1, 2, 5}) {   // over two decades: powers of ten only
                     double v = m * Math.pow(10, e);
                     if (Math.log10(v) >= a - 1e-9 && Math.log10(v) <= b + 1e-9) ticks.add(v);
                 }
@@ -657,100 +778,126 @@ public class Evaluate {
             return t.replaceAll("0+$", "").replaceAll("\\.$", "");
         }
 
-        // ---------- pgfplots, for the paper
-        String latex() {
+        // ---------- pgfplots, for the paper: one file per chart, each sized to a third of the text width,
+        // so that the paper can show the three shared benchmarks side by side. The legends are separate files.
+        static final String STYLE = "  tick label style={font=\\scriptsize}, label style={font=\\scriptsize}, title style={font=\\footnotesize},\n";
+
+        static String colors() {
             StringBuilder t = new StringBuilder("% Generated by: java Evaluate.java compare. Needs \\usepackage{pgfplots} and \\usepgfplotslibrary{statistics}.\n");
-            for (String tool : tools) t.append("\\definecolor{qev-").append(tool).append("}{HTML}{").append(Compare.HEX.getOrDefault(tool, "555555")).append("}\n");
+            for (String tool : Compare.ORDER) t.append("\\definecolor{qev-").append(tool).append("}{HTML}{").append(Compare.HEX.get(tool)).append("}\n");
             for (int k = 0; k < Compare.VERDICTS.length; k++) t.append("\\definecolor{qev-v").append(k).append("}{HTML}{").append(Compare.VERDICT_HEX[k]).append("}\n");
-            t.append("\\begin{tikzpicture}\n");
-            // (a) verdicts: one horizontal stacked bar per verifier, first verifier on top
-            t.append("\\begin{axis}[name=verdicts, xbar stacked, bar width=9pt, width=0.38\\linewidth, height=3.9cm,\n");
-            t.append("  xmin=0, xmax=" + nPairs + ", xlabel={Pairs (of " + nPairs + ")}, ytick={");
+            return t.toString();
+        }
+
+        String title() { return Compare.BENCH_TEX.getOrDefault(bench, bench); }
+
+        /** The verdicts: one horizontal stacked bar per verifier, first verifier on top. */
+        String latexVerdicts() {
+            StringBuilder t = new StringBuilder(colors()).append("\\begin{tikzpicture}\n");
+            t.append("\\begin{axis}[xbar stacked, bar width=7pt, width=\\linewidth, height=3.6cm,\n");
+            t.append("  xmin=0, xmax=" + nPairs + ", xlabel={Pairs}, ytick={");
             for (int i = 0; i < tools.size(); i++) t.append(i == 0 ? "" : ",").append(i + 1);
             t.append("}, yticklabels={");
-            for (int i = tools.size() - 1; i >= 0; i--) t.append(i == tools.size() - 1 ? "" : ",").append(label(tools.get(i)));
-            t.append("}, ymin=0.4, ymax=" + (tools.size() + 0.6) + ",\n");
-            t.append("  tick label style={font=\\scriptsize}, label style={font=\\footnotesize}, title style={font=\\footnotesize},\n");
-            t.append("  title={(a) Verdicts}, legend style={font=\\scriptsize, draw=none, fill=none, legend columns=2, at={(0.5,-0.42)}, anchor=north},\n");
-            t.append("  legend cell align=left, legend image code/.code={\\fill[#1] (0cm,-0.08cm) rectangle (0.25cm,0.08cm);}]\n");
+            for (int i = tools.size() - 1; i >= 0; i--) t.append(i == tools.size() - 1 ? "" : ",").append(label(tools.get(i)).replace(" (DuckDB)", ""));
+            t.append("}, ymin=0.4, ymax=" + (tools.size() + 0.6) + ", y axis line style={draw=none}, ytick style={draw=none},\n");
+            t.append(STYLE).append("  title={" + title() + "}]\n");
             for (int k = 0; k < Compare.VERDICTS.length; k++) {
-                boolean any = false;
-                for (String tool : tools) any |= verdictCounts.get(tool)[k] > 0;
-                if (!any) continue;
-                t.append("\\addplot[fill=qev-v" + k + ", draw=white] coordinates {");
+                t.append("\\addplot[fill=qev-v" + k + ", draw=white, line width=0.3pt] coordinates {");
                 for (int i = 0; i < tools.size(); i++) t.append("(" + verdictCounts.get(tools.get(i))[k] + "," + (tools.size() - i) + ")");
-                t.append("};\n\\addlegendentry{" + Compare.VERDICTS[k] + "}\n");
+                t.append("};\n");
             }
             // the count inside each segment wide enough to hold it: positions saved here, drawn after the axis
             StringBuilder labels = new StringBuilder();
+            String id = bench.replaceAll("[^a-z]", "");
             int nLabel = 0;
             for (int i = 0; i < tools.size(); i++) {
                 int[] c = verdictCounts.get(tools.get(i));
                 double x = 0;
                 for (int k = 0; k < c.length; k++) {
-                    if (c[k] >= Math.max(12, nPairs / 18)) {
+                    if (c[k] >= Math.max(1, nPairs / 9)) {
                         nLabel++;
-                        t.append(String.format(Locale.ROOT, "\\coordinate (qevlbl%d) at (axis cs:%.1f,%d);%n", nLabel, x + c[k] / 2.0, tools.size() - i));
-                        labels.append(String.format("\\node[font=\\tiny, text=%s] at (qevlbl%d) {%d};%n", k == 0 || k == 2 ? "white" : "black", nLabel, c[k]));
+                        t.append(String.format(Locale.ROOT, "\\coordinate (qev%s%d) at (axis cs:%.1f,%d);%n", id, nLabel, x + c[k] / 2.0, tools.size() - i));
+                        labels.append(String.format("\\node[font=\\tiny, text=%s] at (qev%s%d) {%d};%n", k == 0 || k == 2 || k == 3 ? "white" : "black", id, nLabel, c[k]));
                     }
                     x += c[k];
                 }
             }
-            t.append("\\end{axis}\n").append(labels);
-            // (b) definite answers by SQL feature: grouped vertical bars, one color per verifier
-            t.append("\\begin{axis}[name=features, at={(verdicts.east)}, anchor=west, xshift=1.6cm, ybar, bar width=" + (tools.size() > 3 ? 3.5 : 5) + "pt,\n");
-            t.append("  width=0.52\\linewidth, height=3.9cm, ymin=0, ymax=100, ylabel={Pairs answered (\\%)},\n");
-            t.append("  xtick={1,...," + Compare.FEATURES.length + "}, xmin=0.5, xmax=" + (Compare.FEATURES.length + 0.5) + ", xticklabels={");
+            return t.append("\\end{axis}\n").append(labels).append("\\end{tikzpicture}\n").toString();
+        }
+
+        /** The share of pairs each verifier answers definitely (proved or refuted), by SQL feature. */
+        String latexFeatures() {
+            StringBuilder t = new StringBuilder(colors()).append("\\begin{tikzpicture}\n");
+            t.append("\\begin{axis}[ybar, bar width=2.2pt, width=\\linewidth, height=3.6cm, ymin=0, ymax=100, ytick={0,25,50,75,100},\n");
+            t.append("  ylabel={Answered (\\%)}, enlarge x limits=0.14, xtick={1,...," + Compare.FEATURES.length + "}, xticklabels={");
             for (int f = 0; f < Compare.FEATURES.length; f++) t.append(f == 0 ? "" : ",").append("{" + Compare.FEATURES_TEX[f] + "\\\\(" + featureSize[f] + ")}");
-            t.append("}, xticklabel style={align=center},\n");
-            t.append("  tick label style={font=\\scriptsize}, label style={font=\\footnotesize}, title style={font=\\footnotesize},\n");
-            t.append("  title={(b) Definite answers by SQL feature}, ymajorgrids, grid style={black!10},\n");
-            t.append("  legend style={font=\\scriptsize, draw=none, fill=none, legend columns=-1, at={(0.5,-0.62)}, anchor=north},\n");
-            t.append("  legend image code/.code={\\fill[#1] (0cm,-0.08cm) rectangle (0.25cm,0.08cm);}]\n");
+            t.append("}, xtick style={draw=none},\n").append(STYLE).append("  xticklabel style={align=center, font=\\tiny},\n");
+            t.append("  title={" + title() + "}, ymajorgrids, grid style={black!10}]\n");
             for (String tool : tools) {
                 t.append("\\addplot[fill=qev-" + tool + ", draw=none] coordinates {");
                 double[] p = featurePct.get(tool);
                 for (int f = 0; f < p.length; f++) t.append(String.format(Locale.ROOT, "(%d,%.1f)", f + 1, p[f]));
-                t.append("};\n\\addlegendentry{" + label(tool) + "}\n");
+                t.append("};\n");
             }
-            t.append("\\end{axis}\n");
-            // (c) time per answered pair: one candlestick per verifier, every pair as a dot (log scale), under (b).
-            // Drawn on a linear axis of log10(seconds) with 1-2-5 tick labels. Box = middle half of the pairs,
-            // thick line = median, whiskers = fastest and slowest pair.
+            return t.append("\\end{axis}\n\\end{tikzpicture}\n").toString();
+        }
+
+        /**
+         * The time per answered pair: one box per verifier, every pair as a dot, on a log scale (a linear
+         * axis of log10 seconds with 1-2-5 tick labels). Box = middle half of the pairs, thick line = median,
+         * whiskers = fastest and slowest pair.
+         */
+        String latexTime() {
+            StringBuilder t = new StringBuilder(colors()).append("\\begin{tikzpicture}\n");
             double[] range = timeRange();
-            if (range != null) {
-                double a = range[0], b = range[1];
-                List<Double> ticks = timeTicks(a, b);
-                List<String> shown = new ArrayList<>();
-                for (String tool : tools) if (!answeredTimes.get(tool).isEmpty()) shown.add(tool);
-                t.append("\\begin{axis}[at={(features.south)}, anchor=north, yshift=-3.0cm, boxplot/draw direction=y,\n");
-                t.append(String.format(Locale.ROOT, "  width=0.52\\linewidth, height=4.2cm, ymin=0, ymax=%.3f, ytick={", b - a));
-                for (int i = 0; i < ticks.size(); i++) t.append(i == 0 ? "" : ",").append(String.format(Locale.ROOT, "%.4f", Math.log10(ticks.get(i)) - a));
-                t.append("}, yticklabels={");
-                for (int i = 0; i < ticks.size(); i++) t.append(i == 0 ? "" : ",").append(tickLabel(ticks.get(i)));
-                t.append("},\n  ylabel={Time (s, log scale)}, xtick={1,...," + shown.size() + "}, xmin=0.4, xmax=" + (shown.size() + 0.6) + ", xticklabels={");
-                for (int i = 0; i < shown.size(); i++) t.append(i == 0 ? "" : ",").append("{" + label(shown.get(i)).replace(" (DuckDB)", "\\\\(DuckDB)") + "}");
-                t.append("}, xticklabel style={align=center},\n  tick label style={font=\\scriptsize}, label style={font=\\footnotesize}, title style={font=\\footnotesize},\n");
-                t.append("  title={(c) Time per answered pair}, ymajorgrids, grid style={black!10}]\n");
-                Random jitter = new Random(1);
-                for (int i = 0; i < shown.size(); i++) {
-                    String tool = shown.get(i);
-                    List<Double> lg = new ArrayList<>();
-                    for (double x : answeredTimes.get(tool)) lg.add(Math.max(Math.log10(Math.max(x, 1e-3)) - a, 0));
-                    t.append(String.format(Locale.ROOT,
-                            "\\addplot[fill=qev-%s!35, draw=qev-%s, line width=0.5pt, boxplot prepared={draw position=%d, box extend=0.5,"
-                            + " lower whisker=%.3f, lower quartile=%.3f, median=%.3f, upper quartile=%.3f, upper whisker=%.3f},"
-                            + " boxplot/every median/.style={line width=1.2pt}] coordinates {};%n",
-                            tool, tool, i + 1, Collections.min(lg), Compare.quantile(lg, 0.25), Compare.quantile(lg, 0.5),
-                            Compare.quantile(lg, 0.75), Collections.max(lg)));
-                    t.append("\\addplot[only marks, mark=*, mark size=0.5pt, color=qev-" + tool + ", opacity=0.6] coordinates {");
-                    for (double y : lg) t.append(String.format(Locale.ROOT, "(%.3f,%.3f)", i + 1 + (jitter.nextDouble() - 0.5) * 0.3, y));
-                    t.append("};\n");
-                }
-                t.append("\\end{axis}\n");
+            List<String> shown = new ArrayList<>();
+            for (String tool : tools) if (!answeredTimes.get(tool).isEmpty()) shown.add(tool);
+            if (range == null || shown.isEmpty()) return t.append("\\node[font=\\scriptsize] {no answered pairs};\n\\end{tikzpicture}\n").toString();
+            double a = range[0], b = range[1];
+            List<Double> ticks = timeTicks(a, b);
+            t.append(String.format(Locale.ROOT, "\\begin{axis}[boxplot/draw direction=y, width=\\linewidth, height=3.6cm, ymin=0, ymax=%.3f, ytick={", b - a));
+            for (int i = 0; i < ticks.size(); i++) t.append(i == 0 ? "" : ",").append(String.format(Locale.ROOT, "%.4f", Math.log10(ticks.get(i)) - a));
+            t.append("}, yticklabels={");
+            for (int i = 0; i < ticks.size(); i++) t.append(i == 0 ? "" : ",").append(tickLabel(ticks.get(i)));
+            t.append("},\n  ylabel={Seconds (log)}, xtick={1,...," + shown.size() + "}, xmin=0.4, xmax=" + (shown.size() + 0.6) + ", xticklabels={");
+            for (int i = 0; i < shown.size(); i++) t.append(i == 0 ? "" : ",").append("{" + label(shown.get(i)).replace(" (DuckDB)", "") + "}");
+            t.append("}, xticklabel style={rotate=30, anchor=north east, inner sep=1pt}, xtick style={draw=none},\n").append(STYLE);
+            t.append("  title={" + title() + "}, ymajorgrids, grid style={black!10}]\n");
+            Random jitter = new Random(1);
+            for (int i = 0; i < shown.size(); i++) {
+                String tool = shown.get(i);
+                List<Double> lg = new ArrayList<>();
+                for (double x : answeredTimes.get(tool)) lg.add(Math.max(Math.log10(Math.max(x, 1e-3)) - a, 0));
+                t.append(String.format(Locale.ROOT,
+                        "\\addplot[fill=qev-%s!30, draw=qev-%s, line width=0.5pt, boxplot prepared={draw position=%d, box extend=0.55,"
+                        + " lower whisker=%.3f, lower quartile=%.3f, median=%.3f, upper quartile=%.3f, upper whisker=%.3f},"
+                        + " boxplot/every median/.style={line width=1.2pt}] coordinates {};%n",
+                        tool, tool, i + 1, Collections.min(lg), Compare.quantile(lg, 0.25), Compare.quantile(lg, 0.5),
+                        Compare.quantile(lg, 0.75), Collections.max(lg)));
+                t.append("\\addplot[only marks, mark=*, mark size=0.45pt, color=qev-" + tool + ", opacity=0.55] coordinates {");
+                for (double y : lg) t.append(String.format(Locale.ROOT, "(%.3f,%.3f)", i + 1 + (jitter.nextDouble() - 0.5) * 0.32, y));
+                t.append("};\n");
             }
-            t.append("\\end{tikzpicture}\n");
-            return t.toString();
+            return t.append("\\end{axis}\n\\end{tikzpicture}\n").toString();
+        }
+
+        static String legend(List<String> colors, List<String> names) {
+            StringBuilder t = new StringBuilder(colors()).append("\\begin{tikzpicture}[font=\\scriptsize]\n\\matrix[column sep=7pt, nodes={anchor=west, inner sep=1pt}] {\n");
+            for (int i = 0; i < names.size(); i++)
+                t.append("\\node{\\tikz\\fill[" + colors.get(i) + "] (0,0) rectangle (0.25cm,0.16cm);~" + names.get(i) + "}; " + (i + 1 < names.size() ? "& " : ""));
+            return t.append("\\\\\n};\n\\end{tikzpicture}\n").toString();
+        }
+
+        static String legendVerdicts() {
+            List<String> c = new ArrayList<>();
+            for (int k = 0; k < Compare.VERDICTS.length; k++) c.add("qev-v" + k);
+            return legend(c, List.of(Compare.VERDICTS));
+        }
+
+        static String legendVerifiers() {
+            List<String> c = new ArrayList<>(), n = new ArrayList<>();
+            for (String t : Compare.ORDER) { c.add("qev-" + t); n.add(Compare.LABEL.get(t)); }
+            return legend(c, n);
         }
 
         // ---------- SVG, to look at in the codespace
@@ -761,7 +908,7 @@ public class Evaluate {
                     "<rect width='100%%' height='100%%' fill='white'/>%n", W, H));
             // (a) verdicts
             int ax = 120, ay = 40, aw = 240, rowH = 28;
-            s.append(text(ax + aw / 2, 20, "(a) Verdicts", "middle", 13));
+            s.append(text(ax + aw / 2, 20, "(a) Verdicts on " + bench, "middle", 13));
             for (int i = 0; i < tools.size(); i++) {
                 int y = ay + i * (rowH + 8);
                 s.append(text(ax - 6, y + rowH / 2 + 4, label(tools.get(i)), "end", 12));
