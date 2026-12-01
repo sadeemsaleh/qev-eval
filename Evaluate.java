@@ -192,7 +192,10 @@ public class Evaluate {
                 case "EQU" -> "EQ";                                      // equivalent up to the bound
                 case "TMO", "OOM" -> "TIMEOUT";
                 case "UNK" -> "UNKNOWN";
-                default -> "ERROR";                                      // SYN, NIE, NSE, OTE: unsupported
+                default -> {                                             // SYN, NIE, NSE, OTE: unsupported
+                    Files.writeString(tmp.resolve("log.txt"), "\nVeriEQL state " + last + ": unsupported " + json, StandardOpenOption.APPEND);
+                    yield "ERROR";
+                }
             };
         }
     }
@@ -225,6 +228,7 @@ public class Evaluate {
             String json = Files.readString(res);
             if (json.contains("\"state\": \"NEQ\"")) return "NEQ";            // a confirmed counterexample
             if (json.contains("\"state\": \"NO_DIFF\"")) return "EQ";         // no difference found
+            Files.writeString(tmp.resolve("log.txt"), "\n" + json, StandardOpenOption.APPEND);   // its reason, e.g. a DuckDB error
             return "ERROR";                                                   // DuckDB or the constraints not supported
         }
     }
@@ -326,6 +330,7 @@ public class Evaluate {
         int n = limit > 0 ? Math.min(limit, pairs.size()) : pairs.size();
         String[] rows = new String[n];
         Map<String, Integer> counts = new TreeMap<>();
+        Map<String, Integer> reasons = new HashMap<>();          // why pairs ended in ERROR, shown on screen at the end
         List<Integer> order = new ArrayList<>();
         for (int i = 0; i < n; i++) order.add(i);
         Collections.shuffle(order, new Random(rep));          // a different, reproducible order per repetition
@@ -340,6 +345,7 @@ public class Evaluate {
                 Files.createDirectories(RESULTS.resolve("logs"));
                 Files.copy(tmp.resolve("log.txt"), RESULTS.resolve(String.format("logs/%s_%s_%03d.txt", v.name(), bench, i)),
                         StandardCopyOption.REPLACE_EXISTING);
+                reasons.merge(errorReason(tmp.resolve("log.txt")), 1, Integer::sum);
             }
             deleteFolder(tmp);
             rows[i] = String.format(Locale.ROOT, "%s_%03d\t%s\t%.3f%n", bench, i, verdict, elapsed);
@@ -351,6 +357,24 @@ public class Evaluate {
         Path out = RESULTS.resolve(v.name() + "_" + bench + "_rep" + rep + ".tsv");
         Files.writeString(out, tsv.toString());
         System.out.printf("%n  -> %s%n", out);
+        if (!reasons.isEmpty()) {
+            System.out.println("  Why pairs ended in ERROR (most common first; full logs in results/logs/):");
+            reasons.entrySet().stream().sorted((x, y) -> y.getValue() - x.getValue()).limit(3)
+                    .forEach(e -> System.out.printf("    %3d x  %s%n", e.getValue(), e.getKey()));
+        }
+    }
+
+    /** The most telling line of an error log: the first line that names an error or exception. */
+    static String errorReason(Path log) throws IOException {
+        String fallback = "(no message)";
+        for (String line : Files.readAllLines(log)) {
+            String l = line.strip();
+            if (l.isEmpty() || l.startsWith("at ") || l.startsWith("WARNING") || l.startsWith("SLF4J") || l.startsWith("...")) continue;
+            if (l.matches("(?i).*(exception|error|fail|unsupported|not supported|cannot|unable|panicked).*"))
+                return l.length() > 160 ? l.substring(0, 160) + "..." : l;
+            fallback = l.length() > 160 ? l.substring(0, 160) + "..." : l;
+        }
+        return fallback;
     }
 
     /** Starts the process, waits up to the limit, kills it and its children if needed. False = limit hit. */
@@ -558,6 +582,7 @@ public class Evaluate {
         final Map<String, int[]> verdictCounts = new LinkedHashMap<>();   // tool -> count per VERDICTS entry
         final Map<String, double[]> featurePct = new LinkedHashMap<>();   // tool -> % definite answers per feature
         final int[] featureSize = new int[Compare.FEATURES.length];
+        final Map<String, List<Double>> answeredTimes = new LinkedHashMap<>();   // tool -> times of all its answered pairs
         final Map<String, List<List<Double>>> featureTimes = new LinkedHashMap<>();  // tool -> per feature: times of the answered pairs
         int nPairs;
 
@@ -593,23 +618,43 @@ public class Evaluate {
                     ft.add(xs);
                 }
                 featureTimes.put(t, ft);
+                List<Double> all = new ArrayList<>();
+                for (int i = 0; i < v.size(); i++) if (v.get(i).equals("EQ") || v.get(i).equals("NEQ")) all.add(times.get(t).get(i));
+                answeredTimes.put(t, all);
             }
             for (int i = 0; i < Math.min(nPairs, feats.size()); i++) for (int f : feats.get(i)) featureSize[f]++;
         }
 
         String label(String t) { return Compare.LABEL.getOrDefault(t, t); }
 
-        /** Decades spanned by all answered times: {lowest, highest} power of ten, or null if there are none. */
-        int[] decades() {
+        /**
+         * The time axis, fitted to the data: {log10 of the lower end, log10 of the upper end}, from a bit
+         * below the fastest to a bit above the slowest answered pair; null if there are none.
+         */
+        double[] timeRange() {
             double lo = Double.MAX_VALUE, hi = 0;
-            for (var ft : featureTimes.values()) for (var xs : ft) for (double x : xs) { lo = Math.min(lo, x); hi = Math.max(hi, x); }
+            for (var xs : answeredTimes.values()) for (double x : xs) { lo = Math.min(lo, x); hi = Math.max(hi, x); }
             if (hi <= 0) return null;
-            int e0 = (int) Math.floor(Math.log10(Math.max(lo, 0.01)) - 0.05), e1 = Math.max((int) Math.ceil(Math.log10(hi) - 0.05), e0 + 1);
-            return new int[]{e0, e1};
+            double a = Math.log10(Math.max(lo, 0.001) / 1.3), b = Math.log10(hi * 1.3);
+            if (b - a < 0.6) { double m = (a + b) / 2; a = m - 0.3; b = m + 0.3; }   // at least a factor of 4
+            return new double[]{a, b};
         }
 
-        static String decadeLabel(int e) {
-            return e >= 0 ? "" + (long) Math.pow(10, e) : String.format(Locale.ROOT, "%." + (-e) + "f", Math.pow(10, e));
+        /** Tick values at 1, 2 and 5 times a power of ten that fall inside the range (log10 bounds). */
+        static List<Double> timeTicks(double a, double b) {
+            List<Double> ticks = new ArrayList<>();
+            for (int e = (int) Math.floor(a) - 1; e <= (int) Math.ceil(b); e++)
+                for (int m : new int[]{1, 2, 5}) {
+                    double v = m * Math.pow(10, e);
+                    if (Math.log10(v) >= a - 1e-9 && Math.log10(v) <= b + 1e-9) ticks.add(v);
+                }
+            return ticks;
+        }
+
+        static String tickLabel(double v) {
+            if (v >= 1) return "" + (long) Math.round(v);
+            String t = String.format(Locale.ROOT, "%.3f", v);
+            return t.replaceAll("0+$", "").replaceAll("\\.$", "");
         }
 
         // ---------- pgfplots, for the paper
@@ -669,34 +714,38 @@ public class Evaluate {
                 t.append("};\n\\addlegendentry{" + label(tool) + "}\n");
             }
             t.append("\\end{axis}\n");
-            // (c) candlesticks: time per answered pair, by SQL feature, one box per verifier (log scale), under (b).
-            // Drawn on a linear axis of log10(seconds) with decade labels. Box = middle half of the pairs,
-            // line = median, whiskers = fastest and slowest pair.
-            int[] dec = decades();
-            if (dec != null) {
-                int e0 = dec[0], e1 = dec[1], k = tools.size();
-                double step = 0.8 / k;
+            // (c) time per answered pair: one candlestick per verifier, every pair as a dot (log scale), under (b).
+            // Drawn on a linear axis of log10(seconds) with 1-2-5 tick labels. Box = middle half of the pairs,
+            // thick line = median, whiskers = fastest and slowest pair.
+            double[] range = timeRange();
+            if (range != null) {
+                double a = range[0], b = range[1];
+                List<Double> ticks = timeTicks(a, b);
+                List<String> shown = new ArrayList<>();
+                for (String tool : tools) if (!answeredTimes.get(tool).isEmpty()) shown.add(tool);
                 t.append("\\begin{axis}[at={(features.south)}, anchor=north, yshift=-3.0cm, boxplot/draw direction=y,\n");
-                t.append("  width=0.52\\linewidth, height=3.9cm, ymin=0, ymax=" + (e1 - e0) + ", ytick={0,...," + (e1 - e0) + "}, yticklabels={");
-                for (int e = e0; e <= e1; e++) t.append(e == e0 ? "" : ",").append(decadeLabel(e));
-                t.append("},\n  ylabel={Time (s, log scale)},\n");
-                t.append("  xtick={1,...," + Compare.FEATURES.length + "}, xmin=0.5, xmax=" + (Compare.FEATURES.length + 0.5) + ", xticklabels={");
-                for (int f = 0; f < Compare.FEATURES.length; f++) t.append(f == 0 ? "" : ",").append("{" + Compare.FEATURES_TEX[f] + "}");
+                t.append(String.format(Locale.ROOT, "  width=0.52\\linewidth, height=4.2cm, ymin=0, ymax=%.3f, ytick={", b - a));
+                for (int i = 0; i < ticks.size(); i++) t.append(i == 0 ? "" : ",").append(String.format(Locale.ROOT, "%.4f", Math.log10(ticks.get(i)) - a));
+                t.append("}, yticklabels={");
+                for (int i = 0; i < ticks.size(); i++) t.append(i == 0 ? "" : ",").append(tickLabel(ticks.get(i)));
+                t.append("},\n  ylabel={Time (s, log scale)}, xtick={1,...," + shown.size() + "}, xmin=0.4, xmax=" + (shown.size() + 0.6) + ", xticklabels={");
+                for (int i = 0; i < shown.size(); i++) t.append(i == 0 ? "" : ",").append("{" + label(shown.get(i)).replace(" (DuckDB)", "\\\\(DuckDB)") + "}");
                 t.append("}, xticklabel style={align=center},\n  tick label style={font=\\scriptsize}, label style={font=\\footnotesize}, title style={font=\\footnotesize},\n");
-                t.append("  title={(c) Time per answered pair, by SQL feature}, ymajorgrids, grid style={black!10}]\n");
-                for (int i = 0; i < k; i++) {
-                    String tool = tools.get(i);
-                    for (int f = 0; f < Compare.FEATURES.length; f++) {
-                        List<Double> xs = featureTimes.get(tool).get(f);
-                        if (xs.isEmpty()) continue;
-                        List<Double> lg = new ArrayList<>();
-                        for (double x : xs) lg.add(Math.max(Math.log10(Math.max(x, 1e-3)) - e0, 0));
-                        t.append(String.format(Locale.ROOT,
-                                "\\addplot[fill=qev-%s, draw=black, line width=0.3pt, boxplot prepared={draw position=%.3f, box extend=%.3f,"
-                                + " lower whisker=%.3f, lower quartile=%.3f, median=%.3f, upper quartile=%.3f, upper whisker=%.3f}] coordinates {};%n",
-                                tool, f + 1 + (i - (k - 1) / 2.0) * step, step * 0.8, Collections.min(lg), Compare.quantile(lg, 0.25),
-                                Compare.quantile(lg, 0.5), Compare.quantile(lg, 0.75), Collections.max(lg)));
-                    }
+                t.append("  title={(c) Time per answered pair}, ymajorgrids, grid style={black!10}]\n");
+                Random jitter = new Random(1);
+                for (int i = 0; i < shown.size(); i++) {
+                    String tool = shown.get(i);
+                    List<Double> lg = new ArrayList<>();
+                    for (double x : answeredTimes.get(tool)) lg.add(Math.max(Math.log10(Math.max(x, 1e-3)) - a, 0));
+                    t.append(String.format(Locale.ROOT,
+                            "\\addplot[fill=qev-%s!35, draw=qev-%s, line width=0.5pt, boxplot prepared={draw position=%d, box extend=0.5,"
+                            + " lower whisker=%.3f, lower quartile=%.3f, median=%.3f, upper quartile=%.3f, upper whisker=%.3f},"
+                            + " boxplot/every median/.style={line width=1.2pt}] coordinates {};%n",
+                            tool, tool, i + 1, Collections.min(lg), Compare.quantile(lg, 0.25), Compare.quantile(lg, 0.5),
+                            Compare.quantile(lg, 0.75), Collections.max(lg)));
+                    t.append("\\addplot[only marks, mark=*, mark size=0.5pt, color=qev-" + tool + ", opacity=0.6] coordinates {");
+                    for (double y : lg) t.append(String.format(Locale.ROOT, "(%.3f,%.3f)", i + 1 + (jitter.nextDouble() - 0.5) * 0.3, y));
+                    t.append("};\n");
                 }
                 t.append("\\end{axis}\n");
             }
@@ -769,46 +818,45 @@ public class Evaluate {
                 s.append(text(lx + 16, yy, label(tools.get(i)), "start", 11));
                 lx += 30 + (int) (label(tools.get(i)).length() * 6.2);
             }
-            // (c) candlesticks: time per answered pair, by SQL feature (log scale)
+            // (c) time per answered pair: one candlestick per verifier, every pair as a dot (log scale)
             int cy = 345, ch = 230, cbx = 120, cbw = 750;
-            double cslot = cbw / (double) Compare.FEATURES.length, cbarW = Math.min(26, cslot * 0.8 / Math.max(tools.size(), 1));
-            s.append(text(cbx + cbw / 2, cy - 10, "(c) Time per answered pair, by SQL feature", "middle", 13));
+            s.append(text(cbx + cbw / 2, cy - 10, "(c) Time per answered pair", "middle", 13));
             s.append(String.format("<rect x='%d' y='%d' width='%d' height='%d' fill='none' stroke='black'/>%n", cbx, cy, cbw, ch));
-            int[] dec = decades();
-            if (dec != null) {
-                double e0 = dec[0], e1 = dec[1];
-                for (int e = dec[0]; e <= dec[1]; e++) {
-                    double y = cy + ch - ch * (e - e0) / (e1 - e0);
+            double[] range = timeRange();
+            List<String> shown = new ArrayList<>();
+            for (String tool : tools) if (!answeredTimes.get(tool).isEmpty()) shown.add(tool);
+            if (range != null && !shown.isEmpty()) {
+                double e0 = range[0], e1 = range[1];
+                for (double v : timeTicks(e0, e1)) {
+                    double y = cy + ch - ch * (Math.log10(v) - e0) / (e1 - e0);
                     s.append(String.format(Locale.ROOT, "<line x1='%d' y1='%.1f' x2='%d' y2='%.1f' stroke='#eee'/>%n", cbx, y, cbx + cbw, y));
-                    s.append(text(cbx - 5, (int) y + 4, decadeLabel(e), "end", 10));
+                    s.append(text(cbx - 5, (int) y + 4, tickLabel(v), "end", 10));
                 }
                 java.util.function.DoubleUnaryOperator ypos = v -> cy + ch - ch * (Math.log10(Math.max(v, Math.pow(10, e0))) - e0) / (e1 - e0);
-                for (int f = 0; f < Compare.FEATURES.length; f++) {
-                    double cx = cbx + cslot * (f + 0.5);
-                    for (int i = 0; i < tools.size(); i++) {
-                        List<Double> xs = featureTimes.get(tools.get(i)).get(f);
-                        if (xs.isEmpty()) continue;
-                        double x = cx + (i - tools.size() / 2.0) * cbarW, mid = x + (cbarW - 1) / 2;
-                        double mn = ypos.applyAsDouble(Collections.min(xs)), mx = ypos.applyAsDouble(Collections.max(xs));
-                        double q1 = ypos.applyAsDouble(Compare.quantile(xs, 0.25)), q3 = ypos.applyAsDouble(Compare.quantile(xs, 0.75));
-                        double md = ypos.applyAsDouble(Compare.quantile(xs, 0.5));
-                        s.append(String.format(Locale.ROOT,
-                                "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black'/>%n"
-                                + "<rect x='%.1f' y='%.1f' width='%.1f' height='%.1f' fill='#%s' stroke='black' stroke-width='0.5'/>%n"
-                                + "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black' stroke-width='1.5'/>%n",
-                                mid, mn, mid, mx, x, q3, cbarW - 1, Math.max(q1 - q3, 1), Compare.HEX.getOrDefault(tools.get(i), "555555"),
-                                x, md, x + cbarW - 1, md));
-                    }
-                    s.append(text((int) cx, cy + ch + 15, Compare.FEATURES[f], "middle", 11));
+                double cslot = cbw / (double) shown.size(), boxW = Math.min(80, cslot * 0.45);
+                Random jitter = new Random(1);
+                for (int i = 0; i < shown.size(); i++) {
+                    String tool = shown.get(i), c = Compare.HEX.getOrDefault(tool, "555555");
+                    List<Double> xs = answeredTimes.get(tool);
+                    double cx = cbx + cslot * (i + 0.5);
+                    double mn = ypos.applyAsDouble(Collections.min(xs)), mx = ypos.applyAsDouble(Collections.max(xs));
+                    double q1 = ypos.applyAsDouble(Compare.quantile(xs, 0.25)), q3 = ypos.applyAsDouble(Compare.quantile(xs, 0.75));
+                    double md = ypos.applyAsDouble(Compare.quantile(xs, 0.5));
+                    s.append(String.format(Locale.ROOT,
+                            "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='#%s'/>%n"
+                            + "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='#%s'/><line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='#%s'/>%n"
+                            + "<rect x='%.1f' y='%.1f' width='%.1f' height='%.1f' fill='#%s' fill-opacity='0.3' stroke='#%s'/>%n"
+                            + "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='#%s' stroke-width='2.5'/>%n",
+                            cx, mn, cx, mx, c, cx - boxW / 4, mn, cx + boxW / 4, mn, c, cx - boxW / 4, mx, cx + boxW / 4, mx, c,
+                            cx - boxW / 2, q3, boxW, Math.max(q1 - q3, 1), c, c, cx - boxW / 2, md, cx + boxW / 2, md, c));
+                    for (double x : xs)
+                        s.append(String.format(Locale.ROOT, "<circle cx='%.1f' cy='%.1f' r='2' fill='#%s' fill-opacity='0.6'/>%n",
+                                cx + (jitter.nextDouble() - 0.5) * boxW * 0.6, ypos.applyAsDouble(x), c));
+                    s.append(text((int) cx, cy + ch + 16, label(tool), "middle", 11));
+                    s.append(text((int) cx, cy + ch + 30, "median " + String.format(Locale.ROOT, Compare.median(xs) < 10 ? "%.2f" : "%.0f", Compare.median(xs)) + " s", "middle", 10));
                 }
             }
-            int clx = cbx;
-            for (String tool : tools) {
-                s.append(String.format("<rect x='%d' y='%d' width='12' height='10' fill='#%s'/>%n", clx, cy + ch + 28, Compare.HEX.getOrDefault(tool, "555555")));
-                s.append(text(clx + 16, cy + ch + 37, label(tool), "start", 11));
-                clx += 30 + (int) (label(tool).length() * 6.2);
-            }
-            s.append(String.format("<text x='%d' y='%d' text-anchor='middle' transform='rotate(-90 %d %d)'>Time (s)</text>%n",
+            s.append(String.format("<text x='%d' y='%d' text-anchor='middle' transform='rotate(-90 %d %d)'>Time (s, log scale)</text>%n",
                     cbx - 40, cy + ch / 2, cbx - 40, cy + ch / 2));
             return s.append("</svg>\n").toString();
         }
