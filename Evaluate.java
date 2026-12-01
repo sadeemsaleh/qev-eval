@@ -278,13 +278,29 @@ public class Evaluate {
      *   results/summary_shared.csv   per verifier: verdict counts, median time of answered pairs,
      *                                total time, verdict changes between repetitions, run-to-run spread
      *   results/summary_native.csv   each verifier's own benchmarks (one run)
-     *   results/eval_charts.tex      a pgfplots figure with a cactus plot and a box plot, for the paper
+     *   results/eval_charts.tex      the two charts for the paper (pgfplots):
+     *                                (a) the verdicts of each verifier on the shared benchmark,
+     *                                (b) the share of pairs each verifier answers definitely, by SQL feature
+     *   results/eval_charts_preview.svg  the same two charts as an image, to look at in the codespace
      */
     static class Compare {
-        /** Line color per verifier (the paper's taxonomy colors: qevB = representation-based, qevD = search-based). */
-        static final Map<String, String> COLOR = Map.of(
-                "sqlsolver", "qevB!90!black", "spes", "qevB!45", "qed", "qevB!70",
-                "verieql", "qevD!90!black", "testing", "qevD!50");
+        /** One distinct color per verifier, the same in every chart. */
+        static final Map<String, String> HEX = Map.of("sqlsolver", "00796B", "qed", "1565C0", "spes", "E08A00",
+                "verieql", "7B1FA2", "testing", "C2185B");
+        /** Representation-based verifiers first, then search-based ones (the order of the taxonomy). */
+        static final List<String> ORDER = List.of("sqlsolver", "qed", "spes", "verieql", "testing");
+        /** Verifiers whose EQ is a proof; for the others EQ means "equivalent up to the bound" or "no difference found". */
+        static final Set<String> PROVERS = Set.of("sqlsolver", "qed", "spes");
+        static final String[] VERDICTS = {"Proved", "Equivalent up to the bound", "Refuted", "Unknown", "Timeout", "Unsupported"};
+        static final String[] VERDICT_HEX = {"2E7D32", "81C784", "C62828", "9E9E9E", "F9A825", "D7CCC8"};
+        /** SQL features used to group the pairs; a pair belongs to every feature it contains, or to SPJ if none. */
+        static final String[] FEATURES = {"SPJ", "Aggregation", "Outer join", "Subquery", "Set operation"};
+        static final java.util.regex.Pattern[] FEATURE_RE = {
+                null,
+                java.util.regex.Pattern.compile("\\bGROUP BY\\b|\\b(SUM|COUNT|AVG|MIN|MAX)\\s*\\("),
+                java.util.regex.Pattern.compile("\\b(LEFT|RIGHT|FULL)\\s+(OUTER\\s+)?JOIN\\b"),
+                java.util.regex.Pattern.compile("\\bEXISTS\\s*\\(|\\bIN\\s*\\(\\s*SELECT|[=<>]\\s*\\(\\s*SELECT"),
+                java.util.regex.Pattern.compile("\\b(UNION|INTERSECT|EXCEPT)\\b")};
         static final Map<String, String> LABEL = Map.of(
                 "sqlsolver", "SQLSolver", "spes", "SPES", "qed", "QED", "verieql", "VeriEQL", "testing", "Testing");
 
@@ -308,7 +324,7 @@ public class Evaluate {
 
             StringBuilder csv = new StringBuilder("verifier,reps,EQ,NEQ,UNKNOWN,TIMEOUT,ERROR,median_s_answered,total_s,verdict_changes,median_spread_pct,max_spread_pct\n");
             StringBuilder latex = new StringBuilder();
-            Map<String, List<Double>> answeredTimes = new LinkedHashMap<>();
+            Map<String, List<String>> firstVerdicts = new HashMap<>();
             for (var e : byTool.entrySet()) {
                 String tool = e.getKey();
                 List<List<String[]>> reps = new ArrayList<>(e.getValue().values());
@@ -332,7 +348,7 @@ public class Evaluate {
                         if (times.size() > 1 && med > 0) spreads.add((Collections.max(times) - Collections.min(times)) / med * 100);
                     }
                 }
-                answeredTimes.put(tool, answered);
+                firstVerdicts.put(tool, first.stream().map(r -> norm(r[1])).toList());
                 String medA = answered.isEmpty() ? "" : String.format("%.2f", median(answered));
                 csv.append(String.join(",", tool, "" + reps.size(), "" + c.getOrDefault("EQ", 0), "" + c.getOrDefault("NEQ", 0),
                         "" + c.getOrDefault("UNKNOWN", 0), "" + c.getOrDefault("TIMEOUT", 0), "" + c.getOrDefault("ERROR", 0),
@@ -346,15 +362,14 @@ public class Evaluate {
             Files.writeString(RESULTS.resolve("summary_shared.csv"), csv);
             Files.writeString(RESULTS.resolve("summary_native.csv"),
                     "verifier,benchmark,EQ,NEQ,UNKNOWN,TIMEOUT,ERROR\n" + String.join("\n", nativeRows) + "\n");
-            int nPairs = 0;
-            for (var reps : byTool.values()) nPairs = Math.max(nPairs, reps.firstEntry().getValue().size());
-            Files.writeString(RESULTS.resolve("eval_charts.tex"), charts(answeredTimes, nPairs));
-            Files.writeString(RESULTS.resolve("eval_charts_preview.svg"), Svg.charts(answeredTimes, nPairs));
+            Chart chart = new Chart(firstVerdicts);
+            Files.writeString(RESULTS.resolve("eval_charts.tex"), chart.latex());
+            Files.writeString(RESULTS.resolve("eval_charts_preview.svg"), chart.svg());
 
             System.out.println("Shared benchmark (" + SHARED + "):\n" + csv);
             System.out.println("Each verifier's own benchmarks:\n" + Files.readString(RESULTS.resolve("summary_native.csv")));
             System.out.println("% LaTeX rows: Verifier & EQ & NEQ & Unknown & Timeout & Error & median s\n" + latex);
-            System.out.println("Charts for the paper: results/eval_charts.tex  (needs \\usepgfplotslibrary{statistics})");
+            System.out.println("Charts for the paper: results/eval_charts.tex  (needs \\usepackage{pgfplots})");
             System.out.println("Preview to look at now: results/eval_charts_preview.svg  (click it in the file list)");
         }
 
@@ -378,127 +393,188 @@ public class Evaluate {
             return s.get(lo) + (s.get(hi) - s.get(lo)) * (pos - lo);
         }
 
-        /** Cactus plot (pairs answered vs. time per pair) and box plot (time per answered pair), side by side. */
-        static String charts(Map<String, List<Double>> times, int nPairs) {
-            StringBuilder t = new StringBuilder();
-            t.append("% Generated by Evaluate.java compare. Needs \\usepackage{pgfplots} and \\usepgfplotslibrary{statistics}.\n");
-            t.append("\\begin{tikzpicture}\n\\begin{axis}[name=cactus, width=0.48\\linewidth, height=4.2cm, ymode=log,\n");
-            t.append("  xlabel={Pairs answered (of " + nPairs + ")}, ylabel={Time per pair (s)}, xmin=0,\n");
-            t.append("  log ticks with fixed point, tick label style={font=\\scriptsize}, label style={font=\\footnotesize},\n");
-            t.append("  legend style={font=\\scriptsize, draw=none, fill=none, at={(0.02,0.98)}, anchor=north west}, legend cell align=left]\n");
-            for (var e : times.entrySet()) {
-                List<Double> s = new ArrayList<>(e.getValue()); Collections.sort(s);
-                if (s.isEmpty()) continue;
-                t.append("\\addplot[thick, mark=*, mark size=0.7pt, color=" + COLOR.getOrDefault(e.getKey(), "black") + "] coordinates {");
-                for (int i = 0; i < s.size(); i++) t.append(String.format(Locale.ROOT, "(%d,%.3f)", i + 1, Math.max(s.get(i), 0.001)));
-                t.append("};\n\\addlegendentry{" + LABEL.getOrDefault(e.getKey(), e.getKey()) + "}\n");
+        /** Which features a pair of the shared benchmark contains (from the text of both queries). */
+        static List<Set<Integer>> features() throws IOException {
+            Path dir = Paths.get("benchmarks", SHARED);
+            List<String> q1 = Files.readAllLines(dir.resolve("sql1.sql")), q2 = Files.readAllLines(dir.resolve("sql2.sql"));
+            List<Set<Integer>> out = new ArrayList<>();
+            for (int i = 0; i < Math.min(q1.size(), q2.size()); i++) {
+                String q = (q1.get(i) + " " + q2.get(i)).toUpperCase();
+                Set<Integer> f = new TreeSet<>();
+                for (int k = 1; k < FEATURES.length; k++) if (FEATURE_RE[k].matcher(q).find()) f.add(k);
+                if (f.isEmpty()) f.add(0);
+                out.add(f);
             }
-            t.append("\\end{axis}\n");
-            List<String> names = new ArrayList<>();
-            for (var e : times.entrySet()) if (!e.getValue().isEmpty()) names.add(e.getKey());
-            t.append("\\begin{axis}[at={(cactus.east)}, anchor=west, xshift=1.3cm, width=0.44\\linewidth, height=4.2cm, ymode=log,\n");
-            t.append("  ylabel={Time per answered pair (s)}, boxplot/draw direction=y, xmin=0.4, xmax=" + (names.size() + 0.6) + ", xtick={");
-            for (int i = 0; i < names.size(); i++) t.append(i == 0 ? "" : ",").append(i + 1);
-            t.append("}, xticklabels={");
-            for (int i = 0; i < names.size(); i++) t.append(i == 0 ? "" : ",").append(LABEL.getOrDefault(names.get(i), names.get(i)));
-            t.append("},\n  log ticks with fixed point, tick label style={font=\\scriptsize}, label style={font=\\footnotesize}]\n");
-            for (String nme : names) {
-                List<Double> s = times.get(nme);
-                t.append(String.format(Locale.ROOT,
-                        "\\addplot[fill=%s, draw=black, boxplot prepared={draw position=%d, lower whisker=%.3f, lower quartile=%.3f, median=%.3f, upper quartile=%.3f, upper whisker=%.3f}] coordinates {};%n",
-                        COLOR.getOrDefault(nme, "gray"), names.indexOf(nme) + 1, Math.max(Collections.min(s), 0.001), quantile(s, 0.25), quantile(s, 0.5),
-                        quantile(s, 0.75), Collections.max(s)));
+            return out;
+        }
+    }
+
+    // ---------------------------------------------------------------- charts
+    /** The data behind the two charts, drawn both as pgfplots (for the paper) and as SVG (to look at now). */
+    static class Chart {
+        final List<String> tools = new ArrayList<>();
+        final Map<String, int[]> verdictCounts = new LinkedHashMap<>();   // tool -> count per VERDICTS entry
+        final Map<String, double[]> featurePct = new LinkedHashMap<>();   // tool -> % definite answers per feature
+        final int[] featureSize = new int[Compare.FEATURES.length];
+        int nPairs;
+
+        Chart(Map<String, List<String>> verdicts) throws IOException {
+            List<Set<Integer>> feats = Compare.features();
+            for (String t : Compare.ORDER) if (verdicts.containsKey(t)) tools.add(t);
+            for (String t : verdicts.keySet()) if (!tools.contains(t)) tools.add(t);
+            for (String t : tools) {
+                List<String> v = verdicts.get(t);
+                nPairs = Math.max(nPairs, v.size());
+                int[] c = new int[Compare.VERDICTS.length];
+                int[] answered = new int[Compare.FEATURES.length], seen = new int[Compare.FEATURES.length];
+                for (int i = 0; i < v.size(); i++) {
+                    String x = v.get(i);
+                    boolean prover = Compare.PROVERS.contains(t);
+                    int k = switch (x) {
+                        case "EQ" -> prover ? 0 : 1;
+                        case "NEQ" -> 2; case "UNKNOWN" -> 3; case "TIMEOUT" -> 4; default -> 5; };
+                    c[k]++;
+                    boolean definite = k == 0 || k == 2;
+                    if (i < feats.size()) for (int f : feats.get(i)) { seen[f]++; if (definite) answered[f]++; }
+                }
+                verdictCounts.put(t, c);
+                double[] pct = new double[Compare.FEATURES.length];
+                for (int f = 0; f < pct.length; f++) pct[f] = seen[f] == 0 ? 0 : 100.0 * answered[f] / seen[f];
+                featurePct.put(t, pct);
+            }
+            for (int i = 0; i < Math.min(nPairs, feats.size()); i++) for (int f : feats.get(i)) featureSize[f]++;
+        }
+
+        String label(String t) { return Compare.LABEL.getOrDefault(t, t); }
+
+        // ---------- pgfplots, for the paper
+        String latex() {
+            StringBuilder t = new StringBuilder("% Generated by: java Evaluate.java compare. Needs \\usepackage{pgfplots}.\n");
+            for (String tool : tools) t.append("\\definecolor{qev-").append(tool).append("}{HTML}{").append(Compare.HEX.getOrDefault(tool, "555555")).append("}\n");
+            for (int k = 0; k < Compare.VERDICTS.length; k++) t.append("\\definecolor{qev-v").append(k).append("}{HTML}{").append(Compare.VERDICT_HEX[k]).append("}\n");
+            t.append("\\begin{tikzpicture}\n");
+            // (a) verdicts: one horizontal stacked bar per verifier, first verifier on top
+            t.append("\\begin{axis}[name=verdicts, xbar stacked, bar width=9pt, width=0.42\\linewidth, height=3.9cm,\n");
+            t.append("  xmin=0, xmax=" + nPairs + ", xlabel={Pairs (of " + nPairs + ")}, ytick={");
+            for (int i = 0; i < tools.size(); i++) t.append(i == 0 ? "" : ",").append(i + 1);
+            t.append("}, yticklabels={");
+            for (int i = tools.size() - 1; i >= 0; i--) t.append(i == tools.size() - 1 ? "" : ",").append(label(tools.get(i)));
+            t.append("}, ymin=0.4, ymax=" + (tools.size() + 0.6) + ",\n");
+            t.append("  tick label style={font=\\scriptsize}, label style={font=\\footnotesize}, title style={font=\\footnotesize},\n");
+            t.append("  title={(a) Verdicts}, legend style={font=\\scriptsize, draw=none, fill=none, legend columns=2, at={(0.5,-0.42)}, anchor=north},\n");
+            t.append("  legend cell align=left, legend image code/.code={\\fill[#1] (0cm,-0.08cm) rectangle (0.25cm,0.08cm);}]\n");
+            for (int k = 0; k < Compare.VERDICTS.length; k++) {
+                boolean any = false;
+                for (String tool : tools) any |= verdictCounts.get(tool)[k] > 0;
+                if (!any) continue;
+                t.append("\\addplot[fill=qev-v" + k + ", draw=white] coordinates {");
+                for (int i = 0; i < tools.size(); i++) t.append("(" + verdictCounts.get(tools.get(i))[k] + "," + (tools.size() - i) + ")");
+                t.append("};\n\\addlegendentry{" + Compare.VERDICTS[k] + "}\n");
+            }
+            // the count inside each segment wide enough to hold it: positions saved here, drawn after the axis
+            StringBuilder labels = new StringBuilder();
+            int nLabel = 0;
+            for (int i = 0; i < tools.size(); i++) {
+                int[] c = verdictCounts.get(tools.get(i));
+                double x = 0;
+                for (int k = 0; k < c.length; k++) {
+                    if (c[k] >= Math.max(12, nPairs / 18)) {
+                        nLabel++;
+                        t.append(String.format(Locale.ROOT, "\\coordinate (qevlbl%d) at (axis cs:%.1f,%d);%n", nLabel, x + c[k] / 2.0, tools.size() - i));
+                        labels.append(String.format("\\node[font=\\tiny, text=%s] at (qevlbl%d) {%d};%n", k == 0 || k == 2 ? "white" : "black", nLabel, c[k]));
+                    }
+                    x += c[k];
+                }
+            }
+            t.append("\\end{axis}\n").append(labels);
+            // (b) definite answers by SQL feature: grouped vertical bars, one color per verifier
+            t.append("\\begin{axis}[at={(verdicts.east)}, anchor=west, xshift=1.6cm, ybar, bar width=" + (tools.size() > 3 ? 3.5 : 5) + "pt,\n");
+            t.append("  width=0.56\\linewidth, height=3.9cm, ymin=0, ymax=100, ylabel={Pairs answered (\\%)},\n");
+            t.append("  xtick={1,...," + Compare.FEATURES.length + "}, xmin=0.5, xmax=" + (Compare.FEATURES.length + 0.5) + ", xticklabels={");
+            for (int f = 0; f < Compare.FEATURES.length; f++) t.append(f == 0 ? "" : ",").append("{" + Compare.FEATURES[f] + "\\\\(" + featureSize[f] + ")}");
+            t.append("}, xticklabel style={align=center},\n");
+            t.append("  tick label style={font=\\scriptsize}, label style={font=\\footnotesize}, title style={font=\\footnotesize},\n");
+            t.append("  title={(b) Definite answers by SQL feature}, ymajorgrids, grid style={black!10},\n");
+            t.append("  legend style={font=\\scriptsize, draw=none, fill=none, legend columns=-1, at={(0.5,-0.42)}, anchor=north},\n");
+            t.append("  legend image code/.code={\\fill[#1] (0cm,-0.08cm) rectangle (0.25cm,0.08cm);}]\n");
+            for (String tool : tools) {
+                t.append("\\addplot[fill=qev-" + tool + ", draw=none] coordinates {");
+                double[] p = featurePct.get(tool);
+                for (int f = 0; f < p.length; f++) t.append(String.format(Locale.ROOT, "(%d,%.1f)", f + 1, p[f]));
+                t.append("};\n\\addlegendentry{" + label(tool) + "}\n");
             }
             t.append("\\end{axis}\n\\end{tikzpicture}\n");
             return t.toString();
         }
-    }
 
-    // ---------------------------------------------------------------- preview image
-    /** The same two charts as a plain SVG image, to look at in the codespace (the paper uses the .tex version). */
-    static class Svg {
-        static final Map<String, String> HEX = Map.of("sqlsolver", "#006d6d", "spes", "#5fb3b3", "qed", "#2a9d9d",
-                "verieql", "#6a1b6a", "testing", "#b067b0");
-        static final int W = 420, H = 300, L = 60, R = 15, T = 20, B = 50;   // one panel; margins
-
-        static String charts(Map<String, List<Double>> times, int nPairs) {
-            List<String> names = new ArrayList<>();
-            double lo = Double.MAX_VALUE, hi = 0; int most = 1;
-            for (var e : times.entrySet()) {
-                if (e.getValue().isEmpty()) continue;
-                names.add(e.getKey());
-                for (double x : e.getValue()) { lo = Math.min(lo, Math.max(x, 0.001)); hi = Math.max(hi, x); }
-                most = Math.max(most, e.getValue().size());
-            }
-            if (names.isEmpty()) return "<svg xmlns='http://www.w3.org/2000/svg'><text x='10' y='20'>No answered pairs yet</text></svg>";
-            double y0 = Math.floor(Math.log10(lo)), y1 = Math.max(Math.ceil(Math.log10(hi)), y0 + 1);
-            StringBuilder s = new StringBuilder(String.format(Locale.ROOT,
+        // ---------- SVG, to look at in the codespace
+        String svg() {
+            int W = 900, H = 330;
+            StringBuilder s = new StringBuilder(String.format(
                     "<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' font-family='serif' font-size='12'>%n" +
-                    "<rect width='100%%' height='100%%' fill='white'/>%n", 2 * W, H));
-            // left panel: cactus plot
-            axes(s, 0, y0, y1, "Pairs answered (of " + nPairs + ")", "Time per pair (s)");
-            int xmax = most;
-            for (int k = 0; k <= 4; k++) {
-                int v = (int) Math.round(xmax * k / 4.0);
-                double x = L + (W - L - R) * v / (double) xmax;
-                s.append(String.format(Locale.ROOT, "<text x='%.1f' y='%d' text-anchor='middle'>%d</text>%n", x, H - B + 16, v));
-            }
-            int li = 0;
-            for (String n : names) {
-                List<Double> v = new ArrayList<>(times.get(n)); Collections.sort(v);
-                StringBuilder pts = new StringBuilder();
-                for (int i = 0; i < v.size(); i++) {
-                    double x = L + (W - L - R) * (i + 1) / (double) xmax, y = ypos(v.get(i), y0, y1);
-                    pts.append(String.format(Locale.ROOT, "%.1f,%.1f ", x, y));
-                    s.append(String.format(Locale.ROOT, "<circle cx='%.1f' cy='%.1f' r='2' fill='%s'/>%n", x, y, HEX.getOrDefault(n, "black")));
+                    "<rect width='100%%' height='100%%' fill='white'/>%n", W, H));
+            // (a) verdicts
+            int ax = 95, ay = 40, aw = 260, rowH = 28;
+            s.append(text(ax + aw / 2, 20, "(a) Verdicts", "middle", 13));
+            for (int i = 0; i < tools.size(); i++) {
+                int y = ay + i * (rowH + 8);
+                s.append(text(ax - 6, y + rowH / 2 + 4, label(tools.get(i)), "end", 12));
+                double x = ax;
+                int[] c = verdictCounts.get(tools.get(i));
+                for (int k = 0; k < c.length; k++) {
+                    double w = aw * c[k] / (double) Math.max(nPairs, 1);
+                    if (w <= 0) continue;
+                    s.append(String.format(Locale.ROOT, "<rect x='%.1f' y='%d' width='%.1f' height='%d' fill='#%s' stroke='white'/>%n", x, y, w, rowH, Compare.VERDICT_HEX[k]));
+                    if (w > 18) s.append(text((int) (x + w / 2), y + rowH / 2 + 4, "" + c[k], "middle", 10));
+                    x += w;
                 }
-                s.append(String.format("<polyline points='%s' fill='none' stroke='%s' stroke-width='2'/>%n", pts, HEX.getOrDefault(n, "black")));
-                s.append(String.format(Locale.ROOT, "<rect x='%d' y='%d' width='14' height='4' fill='%s'/><text x='%d' y='%d'>%s</text>%n",
-                        L + 10, T + 12 + 16 * li, HEX.getOrDefault(n, "black"), L + 30, T + 17 + 16 * li, Compare.LABEL.getOrDefault(n, n)));
-                li++;
             }
-            // right panel: box plot
-            s.append(String.format("<g transform='translate(%d,0)'>%n", W));
-            axes(s, 0, y0, y1, "", "Time per answered pair (s)");
-            double slot = (W - L - R) / (double) names.size();
-            for (int i = 0; i < names.size(); i++) {
-                List<Double> v = times.get(names.get(i));
-                double cx = L + slot * (i + 0.5), w = Math.min(50, slot * 0.5);
-                double q1 = ypos(Compare.quantile(v, 0.25), y0, y1), q3 = ypos(Compare.quantile(v, 0.75), y0, y1);
-                double md = ypos(Compare.quantile(v, 0.5), y0, y1);
-                double mn = ypos(Collections.min(v), y0, y1), mx = ypos(Collections.max(v), y0, y1);
-                String c = HEX.getOrDefault(names.get(i), "gray");
-                s.append(String.format(Locale.ROOT,
-                        "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black'/>%n" +
-                        "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black'/><line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black'/>%n" +
-                        "<rect x='%.1f' y='%.1f' width='%.1f' height='%.1f' fill='%s' fill-opacity='0.8' stroke='black'/>%n" +
-                        "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black' stroke-width='2'/>%n" +
-                        "<text x='%.1f' y='%d' text-anchor='middle'>%s</text>%n",
-                        cx, mn, cx, mx, cx - w / 4, mn, cx + w / 4, mn, cx - w / 4, mx, cx + w / 4, mx,
-                        cx - w / 2, q3, w, Math.max(q1 - q3, 1), c, cx - w / 2, md, cx + w / 2, md,
-                        cx, H - B + 16, Compare.LABEL.getOrDefault(names.get(i), names.get(i))));
+            int axisY = ay + tools.size() * (rowH + 8);
+            s.append(String.format("<line x1='%d' y1='%d' x2='%d' y2='%d' stroke='black'/>%n", ax, axisY, ax + aw, axisY));
+            for (int k = 0; k <= 4; k++) {
+                int v = (int) Math.round(nPairs * k / 4.0), x = ax + aw * k / 4;
+                s.append(text(x, axisY + 14, "" + v, "middle", 10));
             }
-            s.append("</g>\n</svg>\n");
-            return s.toString();
+            s.append(text(ax + aw / 2, axisY + 30, "Pairs (of " + nPairs + ")", "middle", 12));
+            int ly = axisY + 50;
+            for (int k = 0; k < Compare.VERDICTS.length; k++) {
+                int lx = 20 + (k % 2) * 180, yy = ly + (k / 2) * 16;
+                s.append(String.format("<rect x='%d' y='%d' width='12' height='10' fill='#%s'/>%n", lx, yy - 9, Compare.VERDICT_HEX[k]));
+                s.append(text(lx + 16, yy, Compare.VERDICTS[k], "start", 11));
+            }
+            // (b) definite answers by feature
+            int bx = 470, by = 40, bw = 400, bh = 200;
+            s.append(text(bx + bw / 2, 20, "(b) Definite answers by SQL feature", "middle", 13));
+            s.append(String.format("<rect x='%d' y='%d' width='%d' height='%d' fill='none' stroke='black'/>%n", bx, by, bw, bh));
+            for (int g = 0; g <= 100; g += 20) {
+                double y = by + bh - bh * g / 100.0;
+                s.append(String.format(Locale.ROOT, "<line x1='%d' y1='%.1f' x2='%d' y2='%.1f' stroke='#eee'/>%n", bx, y, bx + bw, y));
+                s.append(text(bx - 5, (int) y + 4, "" + g, "end", 10));
+            }
+            s.append(String.format("<text x='%d' y='%d' text-anchor='middle' transform='rotate(-90 %d %d)'>Pairs answered (%%)</text>%n",
+                    bx - 32, by + bh / 2, bx - 32, by + bh / 2));
+            double slot = bw / (double) Compare.FEATURES.length, barW = Math.min(16, slot * 0.8 / Math.max(tools.size(), 1));
+            for (int f = 0; f < Compare.FEATURES.length; f++) {
+                double cx = bx + slot * (f + 0.5);
+                for (int i = 0; i < tools.size(); i++) {
+                    double pct = featurePct.get(tools.get(i))[f], h = bh * pct / 100.0;
+                    double x = cx + (i - tools.size() / 2.0) * barW;
+                    s.append(String.format(Locale.ROOT, "<rect x='%.1f' y='%.1f' width='%.1f' height='%.1f' fill='#%s'/>%n",
+                            x, by + bh - h, barW - 1, h, Compare.HEX.getOrDefault(tools.get(i), "555555")));
+                }
+                s.append(text((int) cx, by + bh + 15, Compare.FEATURES[f], "middle", 11));
+                s.append(text((int) cx, by + bh + 28, "(" + featureSize[f] + ")", "middle", 10));
+            }
+            for (int i = 0; i < tools.size(); i++) {
+                int lx = bx + 20 + i * 90, yy = by + bh + 52;
+                s.append(String.format("<rect x='%d' y='%d' width='12' height='10' fill='#%s'/>%n", lx, yy - 9, Compare.HEX.getOrDefault(tools.get(i), "555555")));
+                s.append(text(lx + 16, yy, label(tools.get(i)), "start", 11));
+            }
+            return s.append("</svg>\n").toString();
         }
 
-        static double ypos(double v, double y0, double y1) {
-            double lv = Math.log10(Math.max(v, 0.001));
-            return H - B - (H - B - T) * (lv - y0) / (y1 - y0);
-        }
-
-        /** Frame, log-scale y ticks (with plain numbers) and axis titles of one panel. */
-        static void axes(StringBuilder s, int dx, double y0, double y1, String xlabel, String ylabel) {
-            s.append(String.format("<rect x='%d' y='%d' width='%d' height='%d' fill='none' stroke='black'/>%n", L, T, W - L - R, H - B - T));
-            for (int e = (int) y0; e <= (int) y1; e++) {
-                double v = Math.pow(10, e), y = ypos(v, y0, y1);
-                String lbl = e >= 0 ? String.format("%d", (long) v) : String.format(Locale.ROOT, "%." + (-e) + "f", v);
-                s.append(String.format(Locale.ROOT, "<line x1='%d' y1='%.1f' x2='%d' y2='%.1f' stroke='#ddd'/>" +
-                        "<text x='%d' y='%.1f' text-anchor='end'>%s</text>%n", L, y, W - R, y, L - 5, y + 4, lbl));
-            }
-            s.append(String.format("<text x='%d' y='%d' text-anchor='middle'>%s</text>%n", (L + W - R) / 2, H - 12, xlabel));
-            s.append(String.format("<text x='15' y='%d' text-anchor='middle' transform='rotate(-90 15 %d)'>%s</text>%n",
-                    (T + H - B) / 2, (T + H - B) / 2, ylabel));
+        static String text(int x, int y, String t, String anchor, int size) {
+            return String.format("<text x='%d' y='%d' text-anchor='%s' font-size='%d'>%s</text>%n", x, y, anchor, size, t);
         }
     }
 }

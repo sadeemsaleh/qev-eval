@@ -46,7 +46,10 @@ VeriEQL checks bounds 1 to 5 and stops at the first counterexample. Its `EQ` mea
    This writes:
    - `results/summary_shared.csv`
    - `results/summary_native.csv`
-   - `results/eval_charts.tex`: the cactus plot and box plot for the paper (pgfplots)
+   - `results/eval_charts.tex`: the two charts for the paper (pgfplots; needs `\usepackage{pgfplots}`)
+     - **(a) Verdicts:** for each verifier, how many of the shared pairs it proved, found equivalent up to the bound, refuted, left unknown, timed out on, or did not support.
+     - **(b) Definite answers by SQL feature:** for each feature (SPJ, aggregation, outer join, subquery, set operation), the share of pairs each verifier proved or refuted.
+   - `results/eval_charts_preview.svg`: the same two charts as an image; click it to look at it in the codespace
 
 5. **Download** the `results` folder and `run.log`, then stop the codespace at github.com/codespaces.
 
