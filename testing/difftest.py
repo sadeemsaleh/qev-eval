@@ -9,8 +9,11 @@ are reported as UNSUPPORTED.
 
 Input: VeriEQL-style jsonlines (schema, constraint, pair).
 """
-import argparse, collections, datetime, json, math, random, sys, time, decimal
+import argparse, collections, datetime, json, math, random, re, sys, time, decimal
+import os
 import duckdb
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # python -I does not add this folder
+import normalize   # rewrites each query into DuckDB's dialect (testing/normalize.py)
 
 TYPE_MAP = {'INT': 'INTEGER', 'VARCHAR': 'VARCHAR', 'DATE': 'DATE', 'BOOLEAN': 'BOOLEAN',
             'BOOL': 'BOOLEAN', 'NUMERIC': 'DOUBLE', 'TIME': 'TIME'}
@@ -190,12 +193,41 @@ def bag(rows):
     return collections.Counter(tuple(norm(x) for x in r) for r in rows)
 
 
-def check_pair(item, budget, trials, seed, max_rows):
+SQL_FUNCTIONS = {'COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'CAST', 'COALESCE', 'EXISTS', 'IN', 'ABS', 'IF', 'CONCAT',
+                 'UPPER', 'LOWER', 'LENGTH', 'SUBSTRING', 'ROUND', 'NULLIF', 'VALUES', 'ANY', 'ALL', 'NOT', 'AND', 'OR'}
+
+
+def predicates(item, queries):
+    """Uninterpreted predicates such as B(X) over a table alias (VeriEQL's symbolic predicates)."""
+    if not item.get('has-symbolic-predicates'):
+        return {}
+    names = {}
+    for q in queries:
+        for name, args in re.findall(r'\b([A-Za-z_]\w*)\s*\(\s*([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*\)', q):
+            if name.upper() not in SQL_FUNCTIONS:
+                names[name] = len(args.split(','))
+    return names
+
+
+def define_predicates(con, names, salt):
+    """A random predicate over whole rows: a new one for every random database."""
+    for n, k in names.items():
+        params = ', '.join(f'r{i}' for i in range(k))
+        # the values of the row only: B(X) may name a table alias (a row) or, when a column has the same
+        # name, that column, and both must give the same answer for the same values
+        body = " || '|' || ".join(f"regexp_replace(coalesce(CAST(r{i} AS VARCHAR), 'NULL'), '''[^'']*'': |[{{}}]', '', 'g')"
+                                  for i in range(k))
+        con.execute(f"CREATE OR REPLACE MACRO {n}({params}) AS (hash({body} || '{n}{salt}') % 2 = 0)")
+
+
+def check_pair(item, budget, trials, seed, max_rows, dialect=''):
     inst = Instance(item)
     if not inst.supported:
         return {'state': 'UNSUPPORTED', 'reason': 'constraints'}
-    q1, q2 = [q.strip().rstrip(';') for q in item['pair']]
+    q1, q2 = [normalize.to_duckdb(q.strip().rstrip(';'), dialect) for q in item['pair']]
+    preds = predicates(item, (q1, q2))
     con = duckdb.connect()
+    define_predicates(con, preds, 0)
     try:
         inst.create(con)
         for q in (q1, q2):
@@ -207,6 +239,7 @@ def check_pair(item, budget, trials, seed, max_rows):
     while tested < trials and time.time() - start < budget:
         db = inst.random_db(rng, max_rows)
         inst.load(con, db)
+        define_predicates(con, preds, tested)
         try:
             if not inst.valid(con):
                 rejected += 1
@@ -238,11 +271,12 @@ def main():
     ap.add_argument('--trials', type=int, default=500, help='max random databases per pair')
     ap.add_argument('--max-rows', type=int, default=4)
     ap.add_argument('--seed', type=int, default=2026)
+    ap.add_argument('--dialect', default='', help='dialect of the queries: calcite, spark, or empty')
     a = ap.parse_args()
     with open(a.file) as f, open(a.out, 'w') as w:
         for line in f:
             item = json.loads(line)
-            res = check_pair(item, a.budget, a.trials, a.seed, a.max_rows)
+            res = check_pair(item, a.budget, a.trials, a.seed, a.max_rows, a.dialect)
             res['index'] = item.get('index')
             w.write(json.dumps(res, default=str) + '\n')
             w.flush()

@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit;
  *   java Evaluate.java <verifier> [seconds] [run] [first N pairs] [--hours H]   run one verifier
  *   java Evaluate.java all        [seconds] [run]                 [--hours H]   run every verifier
  *   java Evaluate.java compare                                                  tables and charts
+ *   java Evaluate.java retry <verifier> [seconds] [run]                         rerun only the ERROR pairs of one run
  * Verifiers: sqlsolver, qed, spes, verieql, testing
  * One command does ONE run. Run 1 covers the shared benchmarks and each verifier's own suites; runs 2
  * and 3 (e.g. on later days) repeat only the shared benchmarks. "compare" combines all runs found in
@@ -229,6 +230,12 @@ public class Evaluate {
 
         public Map<String, List<Path[]>> benchmarks() throws IOException { return new VeriEQL().benchmarks(); }
 
+        /** The SQL dialect the pairs were written in, so that testing/normalize.py can rewrite them for DuckDB. */
+        static String dialect(Path file) {
+            String f = file.getFileName().toString();
+            return f.contains("calcite") ? "calcite" : f.contains("spark") ? "spark" : "";
+        }
+
         public String run(Path[] pair, Path tmp, int seconds) throws Exception {
             if (!Files.exists(python)) throw new IllegalStateException("Testing is not set up: run  bash setup/testing.sh");
             String line = Files.readAllLines(pair[0]).get(Integer.parseInt(pair[1].toString()));
@@ -237,7 +244,8 @@ public class Evaluate {
             int budget = Math.max(1, Math.min(BUDGET, seconds - 1));
             ProcessBuilder pb = new ProcessBuilder(python.toString(), "-I", Paths.get("testing/difftest.py").toAbsolutePath().toString(),
                     "-f", tmp.resolve("pair.jsonlines").toString(), "-o", res.toString(),
-                    "--budget", "" + budget, "--trials", "" + TRIALS, "--max-rows", "" + MAX_ROWS);
+                    "--budget", "" + budget, "--trials", "" + TRIALS, "--max-rows", "" + MAX_ROWS,
+                    "--dialect", dialect(pair[0]));
             if (!runWithLimit(pb, tmp, seconds)) return null;
             if (!nonEmpty(res)) return "ERROR";
             String json = Files.readString(res);
@@ -331,6 +339,11 @@ public class Evaluate {
         if (h >= 0) { hours = Double.parseDouble(a.get(h + 1)); a.remove(h + 1); a.remove(h); }
         if (a.isEmpty()) { System.out.println("Usage: java Evaluate.java <sqlsolver|qed|spes|verieql|testing|all|compare> [seconds] [run] [first N] [--hours H]"); return; }
         if (a.get(0).equals("compare")) { Compare.run(); return; }
+        if (a.get(0).equals("retry")) {        // java Evaluate.java retry <verifier> [seconds] [run]
+            int sec = a.size() > 2 ? Integer.parseInt(a.get(2)) : 60, r = a.size() > 3 ? Integer.parseInt(a.get(3)) : 1;
+            for (Verifier v : VERIFIERS) if (v.name().equals(a.get(1))) retryErrors(v, r, sec);
+            return;
+        }
         int seconds = a.size() > 1 ? Integer.parseInt(a.get(1)) : 60;
         int run = a.size() > 2 ? Integer.parseInt(a.get(2)) : 1;
         int limit = a.size() > 3 ? Integer.parseInt(a.get(3)) : 0;
@@ -414,6 +427,45 @@ public class Evaluate {
     }
 
     /** The most telling line of an error log: the first line that names an error or exception. */
+    /**
+     * Reruns only the pairs that ended in ERROR in one run of one verifier, and updates that run's results
+     * in place. Used after a fix that can only affect such pairs (for example, testing/normalize.py),
+     * so that the pairs that already had a verdict keep it, and their time, without being run again.
+     */
+    static void retryErrors(Verifier v, int rep, int seconds) throws Exception {
+        for (var e : v.benchmarks().entrySet()) {
+            Path out = RESULTS.resolve(v.name() + "_" + e.getKey() + "_rep" + rep + ".tsv");
+            if (!Files.exists(out)) continue;
+            List<String> lines = new ArrayList<>(Files.readAllLines(out));
+            Map<String, Integer> before = new TreeMap<>(), after = new TreeMap<>();
+            int retried = 0;
+            for (int row = 1; row < lines.size(); row++) {
+                String[] f = lines.get(row).split("\t");
+                before.merge(f[1], 1, Integer::sum);
+                if (f[1].equals("ERROR")) {
+                    int i = Integer.parseInt(f[0].substring(f[0].lastIndexOf('_') + 1));
+                    Path tmp = Files.createTempDirectory("qev");
+                    long start = System.nanoTime();
+                    String verdict = v.run(e.getValue().get(i), tmp, seconds);
+                    double elapsed = (System.nanoTime() - start) / 1e9;
+                    if (verdict == null) verdict = "LIMIT";
+                    if (verdict.equals("ERROR") && Files.exists(tmp.resolve("log.txt"))) {
+                        Files.createDirectories(RESULTS.resolve("logs"));
+                        Files.copy(tmp.resolve("log.txt"), RESULTS.resolve(String.format("logs/%s_%s_%03d.txt", v.name(), e.getKey(), i)),
+                                StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    deleteFolder(tmp);
+                    lines.set(row, String.format(Locale.ROOT, "%s\t%s\t%.3f", f[0], verdict, elapsed));
+                    f[1] = verdict;
+                    System.out.printf("\r%s %s run %d: retried %d   ", v.name(), e.getKey(), rep, ++retried);
+                }
+                after.merge(f[1], 1, Integer::sum);
+            }
+            Files.write(out, lines);
+            System.out.printf("%n%s %s run %d: before %s, after %s%n", v.name(), e.getKey(), rep, before, after);
+        }
+    }
+
     static String errorReason(Path log) throws IOException {
         String fallback = "(no message)";
         List<String> lines = Files.readAllLines(log);
