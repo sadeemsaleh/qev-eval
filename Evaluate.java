@@ -416,8 +416,16 @@ public class Evaluate {
     /** The most telling line of an error log: the first line that names an error or exception. */
     static String errorReason(Path log) throws IOException {
         String fallback = "(no message)";
-        for (String line : Files.readAllLines(log)) {
-            String l = line.strip();
+        List<String> lines = Files.readAllLines(log);
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i), l = line.strip();
+            // QED's parser prints "In statement:", the statement (indented), then the actual error: report that
+            if (l.endsWith("In statement:")) {
+                int j = i + 1;
+                while (j < lines.size() && (lines.get(j).startsWith("\t") || lines.get(j).isBlank())) j++;
+                if (j < lines.size()) { String e = lines.get(j).strip(); return "QED parser: " + (e.length() > 150 ? e.substring(0, 150) + "..." : e); }
+            }
+            if (l.startsWith("Warning: Skipping problematic statement")) return "QED parser skipped a CREATE TABLE statement";
             if (l.isEmpty() || l.startsWith("at ") || l.startsWith("WARNING") || l.startsWith("SLF4J") || l.startsWith("...")) continue;
             if (l.matches("(?i).*(exception|error|fail|unsupported|not supported|cannot|unable|panicked).*"))
                 return l.length() > 160 ? l.substring(0, 160) + "..." : l;

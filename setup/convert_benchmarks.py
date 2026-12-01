@@ -48,8 +48,40 @@ def ref(t, c):
     return {'value': f'{t}__{c}'}
 
 def qed_ddl(ddl):
-    """QED's parser does not support foreign keys yet: drop REFERENCES clauses."""
-    return re.sub(r'\s+references\s+`?\w+`?\s*\([^)]*\)', '', ddl, flags=re.I)
+    """Write a schema in the DDL that QED's parser reads (its README): no foreign keys, which it does not
+    support yet; no backticks, since it quotes identifiers with double quotes (backticks made it skip every
+    table); keys as table-level PRIMARY KEY (...) clauses; and no explicit NULL, which is the default."""
+    out = []
+    for m in re.finditer(r'CREATE TABLE\s+`?(\w+)`?\s*\((.*?)\);', ddl, re.S | re.I):
+        t, body = m.group(1), m.group(2)
+        cols, keys = [], []
+        for line in body.split('\n'):
+            line = line.strip().rstrip(',').replace('`', '')
+            if not line:
+                continue
+            line = re.sub(r'\s+references\s+\w+\s*\([^)]*\)', '', line, flags=re.I)
+            if re.match(r'primary\s+key', line, re.I):
+                keys.append(line)
+                continue
+            if re.search(r'\bprimary\s+key\b', line, re.I):
+                line = re.sub(r'\s+primary\s+key\b', '', line, flags=re.I)
+                keys.append(f'PRIMARY KEY ({line.split()[0]})')
+            line = re.sub(r'(?<!not)\s+null\b', '', line, flags=re.I)
+            cols.append('    ' + ' '.join(line.split()))
+        out.append(f'CREATE TABLE {t} (\n' + ',\n'.join(cols + ['    ' + k for k in keys]) + '\n);')
+    return '\n\n'.join(out) + '\n'
+
+
+def fix_qed_files():
+    """Rewrite the schema part (the CREATE TABLE statements) of every QED input file with qed_ddl.
+    The queries, which follow the schema, are kept verbatim."""
+    import glob
+    for f in sorted(glob.glob('benchmarks-qed/*/*.sql')):
+        text = open(f).read()
+        stmts = [x for x in re.split(r';\s*\n', text) if x.strip()]
+        ddl = ';\n'.join(x for x in stmts if x.strip().upper().startswith('CREATE')) + ';'
+        queries = [x.strip().rstrip(';') for x in stmts if not x.strip().upper().startswith('CREATE')]
+        write(f, qed_ddl(ddl).strip() + '\n\n' + ''.join(q + ';\n\n' for q in queries).rstrip('\n') + '\n')
 
 def ddl_from_verieql(schema, constraint):
     """Write a VeriEQL schema (JSON) as MySQL DDL, with primary and foreign keys."""
@@ -117,5 +149,7 @@ def main():
     write('benchmarks/literature64/schema.sql', '-- one schema per pair: see schemas/\n')
     print('spark127:', len(q1), 'pairs;', 'literature64:', len(pairs), 'pairs')
 
-if __name__ == '__main__':
+if __name__ == '__main__' and len(__import__('sys').argv) > 1 and __import__('sys').argv[1] == 'fix-qed':
+    fix_qed_files()
+elif __name__ == '__main__':
     main()
