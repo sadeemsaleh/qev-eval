@@ -9,7 +9,7 @@ are reported as UNSUPPORTED.
 
 Input: VeriEQL-style jsonlines (schema, constraint, pair).
 """
-import argparse, collections, datetime, json, random, sys, time, decimal
+import argparse, collections, datetime, json, math, random, sys, time, decimal
 import duckdb
 
 TYPE_MAP = {'INT': 'INTEGER', 'VARCHAR': 'VARCHAR', 'DATE': 'DATE', 'BOOLEAN': 'BOOLEAN',
@@ -178,6 +178,8 @@ class Instance:
 
 def norm(v):
     if isinstance(v, float):
+        if math.isnan(v):
+            return 'NaN'   # NaN != NaN in Python: without this, two identical results would differ
         return round(v, 6)
     if isinstance(v, decimal.Decimal):
         return round(float(v), 6)

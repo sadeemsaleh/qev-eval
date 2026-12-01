@@ -470,12 +470,12 @@ public class Evaluate {
      */
     static class Compare {
         /**
-         * One color per verifier, the same in every chart, following the paper's taxonomy: representation-based
+         * One color per verifier, the same in every chart, following the paper's taxonomy: proof-based
          * verifiers in shades of teal, search-based ones in shades of violet.
          */
         static final Map<String, String> HEX = Map.of("sqlsolver", "005F5F", "qed", "2A9D9D", "spes", "8ACFCB",
                 "verieql", "5B2A86", "testing", "B48FD3");
-        /** Representation-based verifiers first, then search-based ones (the order of the taxonomy). */
+        /** Proof-based verifiers first, then search-based ones (the order of the taxonomy). */
         static final List<String> ORDER = List.of("sqlsolver", "qed", "spes", "verieql", "testing");
         /** Verifiers whose EQ is a proof; for the others EQ means "equivalent up to the bound" or "no difference found". */
         static final Set<String> PROVERS = Set.of("sqlsolver", "qed", "spes");

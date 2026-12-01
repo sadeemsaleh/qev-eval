@@ -71,7 +71,7 @@ The testing baseline (`testing/difftest.py`) runs both queries on up to 500 rand
      - **Verdicts:** for each verifier, how many pairs it proved, found no counterexample for (VeriEQL's bounded search, or testing), refuted, left unknown, timed out on, or did not support.
      - **Features:** for each SQL feature (SPJ, aggregation, outer join, subquery, set operation), the share of pairs each verifier proved or refuted.
      - **Time:** time per answered pair, one box per verifier with every pair as a dot, on a log scale. The box covers the middle half of the pairs, the line is the median, and the whiskers reach the fastest and the slowest pair.
-   - Colors follow the paper's taxonomy: SQLSolver, QED and SPES (representation-based) in shades of teal, VeriEQL and testing (search-based) in shades of violet.
+   - Colors follow the paper's taxonomy: SQLSolver, QED and SPES (proof-based) in shades of teal, VeriEQL and testing (search-based) in shades of violet.
    - `results/conflicts_<benchmark>.csv`: pairs where one verifier proved equivalence and another reported non-equivalence. Check each one by hand: it is a soundness issue, a difference in assumed semantics or constraints, or a wrong benchmark label.
    - `results/eval_charts_<benchmark>_preview.svg`: the charts as an image; click it to look at it in the codespace
 
