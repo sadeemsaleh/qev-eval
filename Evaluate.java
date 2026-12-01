@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit;
  *   java Evaluate.java <verifier> [seconds] [repetitions] [first N pairs]   run one verifier
  *   java Evaluate.java all        [seconds] [repetitions]                   run every verifier
  *   java Evaluate.java compare                                              tables and charts
- * Verifiers: sqlsolver, spes, verieql, testing
+ * Verifiers: sqlsolver, qed, spes, verieql, testing
  * In every repetition the pairs run in a different random order (seed = repetition number), so that
  * the order cannot bias the times; each pair keeps its fixed ID, and results are written in ID order.
  * Defaults: 60 seconds per pair, 3 repetitions of calcite232, all pairs.
@@ -229,11 +229,82 @@ public class Evaluate {
         }
     }
 
-    static final List<Verifier> VERIFIERS = List.of(new SQLSolver(), new Spes(), new VeriEQL(), new Testing());
+    // ---------------------------------------------------------------- QED
+    /**
+     * QED: its parser turns a .sql file (schema + two queries) into JSON, and its prover checks the
+     * JSON with Z3 and cvc5. On the shared benchmark the time of a pair includes parsing, and both
+     * steps share one limit. QED's own suite (444 Calcite pairs) ships already parsed, as JSON.
+     * QED's parser does not support foreign keys, so they are left out of its schema (fewer
+     * constraints can only make it prove fewer pairs).
+     */
+    static class QED implements Verifier {
+        final Path prover = TOOLS.resolve("qed-prover/target/release/qed-prover");
+        final Path solvers = TOOLS.resolve("qed-solvers/bin");
+        public String name() { return "qed"; }
+
+        public Map<String, List<Path[]>> benchmarks() throws IOException {
+            Map<String, List<Path[]>> out = new LinkedHashMap<>();
+            Path shared = Paths.get("benchmarks-qed", SHARED);
+            if (Files.isDirectory(shared)) out.put(SHARED, files(shared, ".sql"));
+            Path own = TOOLS.resolve("qed-prover/tests/calcite");
+            if (Files.isDirectory(own)) out.put("native_calcite444", files(own, ".json"));
+            return out;
+        }
+
+        static List<Path[]> files(Path dir, String ext) throws IOException {
+            try (var f = Files.list(dir)) {
+                return f.filter(p -> p.toString().endsWith(ext)).sorted().map(p -> new Path[]{p.toAbsolutePath()}).toList();
+            }
+        }
+
+        public String run(Path[] pair, Path tmp, int seconds) throws Exception {
+            if (!Files.exists(prover)) throw new IllegalStateException("QED is not built: run  bash setup/qed.sh");
+            long start = System.nanoTime();
+            Path json = tmp.resolve("pair.json");
+            if (pair[0].toString().endsWith(".sql")) {
+                Files.copy(pair[0], tmp.resolve("pair.sql"));
+                ProcessBuilder parse = new ProcessBuilder(java21(), "--enable-preview",
+                        "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED", "-jar", parserJar().toString(), "pair.sql")
+                        .directory(tmp.toFile());
+                if (!runWithLimit(parse, tmp, seconds)) return null;
+                Files.move(tmp.resolve("log.txt"), tmp.resolve("parse-log.txt"));
+                if (!Files.exists(json)) { Files.copy(tmp.resolve("parse-log.txt"), tmp.resolve("log.txt")); return "ERROR"; }  // parser rejected the pair
+            } else {
+                Files.copy(pair[0], json);
+            }
+            int left = (int) Math.max(1, Math.ceil(seconds - (System.nanoTime() - start) / 1e9));
+            ProcessBuilder prove = new ProcessBuilder(prover.toString(), json.toString()).directory(tmp.toFile());
+            prove.environment().put("QED_SMT_TIMEOUT", "10000");   // QED's default: 10 s per solver call
+            prove.environment().put("PATH", solvers + ":" + System.getenv("PATH"));
+            if (!runWithLimit(prove, tmp, left)) return null;
+            String log = Files.readString(tmp.resolve("log.txt"));
+            if (log.contains("Equivalence is provable")) return "EQ";
+            if (log.contains("Equivalence is not provable")) return "UNKNOWN";
+            return "ERROR";
+        }
+
+        Path parserJar() throws IOException {
+            Path target = TOOLS.resolve("qed-parser/target");
+            if (Files.isDirectory(target)) {
+                try (var f = Files.list(target)) {
+                    Optional<Path> j = f.filter(p -> p.toString().endsWith("jar-with-dependencies.jar")).findFirst();
+                    if (j.isPresent()) return j.get();
+                }
+            }
+            throw new IllegalStateException("QED's parser is not built: run  bash setup/qed.sh");
+        }
+
+        static String java21() {
+            Path j = Paths.get("/usr/lib/jvm/java-21-openjdk-amd64/bin/java");
+            return Files.exists(j) ? j.toString() : "java";
+        }
+    }
+
+    static final List<Verifier> VERIFIERS = List.of(new SQLSolver(), new QED(), new Spes(), new VeriEQL(), new Testing());
 
     // ---------------------------------------------------------------- running
     public static void main(String[] args) throws Exception {
-        if (args.length == 0) { System.out.println("Usage: java Evaluate.java <sqlsolver|spes|verieql|testing|all|compare> [seconds] [reps] [first N]"); return; }
+        if (args.length == 0) { System.out.println("Usage: java Evaluate.java <sqlsolver|qed|spes|verieql|testing|all|compare> [seconds] [reps] [first N]"); return; }
         if (args[0].equals("compare")) { Compare.run(); return; }
         int seconds = args.length > 1 ? Integer.parseInt(args[1]) : 60;
         int reps = args.length > 2 ? Integer.parseInt(args[2]) : 3;
@@ -327,6 +398,8 @@ public class Evaluate {
         static final String[] VERDICT_HEX = {"2E7D32", "81C784", "C62828", "9E9E9E", "F9A825", "D7CCC8"};
         /** SQL features used to group the pairs; a pair belongs to every feature it contains, or to SPJ if none. */
         static final String[] FEATURES = {"SPJ", "Aggregation", "Outer join", "Subquery", "Set operation"};
+        /** The same names, wrapped for the narrow axes of the paper's figure. */
+        static final String[] FEATURES_TEX = {"SPJ", "Aggre-\\\\gation", "Outer\\\\join", "Sub-\\\\query", "Set\\\\operation"};
         static final java.util.regex.Pattern[] FEATURE_RE = {
                 null,
                 java.util.regex.Pattern.compile("\\bGROUP BY\\b|\\b(SUM|COUNT|AVG|MIN|MAX)\\s*\\("),
@@ -334,7 +407,7 @@ public class Evaluate {
                 java.util.regex.Pattern.compile("\\bEXISTS\\s*\\(|\\bIN\\s*\\(\\s*SELECT|[=<>]\\s*\\(\\s*SELECT"),
                 java.util.regex.Pattern.compile("\\b(UNION|INTERSECT|EXCEPT)\\b")};
         static final Map<String, String> LABEL = Map.of(
-                "sqlsolver", "SQLSolver", "spes", "SPES", "qed", "QED", "verieql", "VeriEQL", "testing", "Testing");
+                "sqlsolver", "SQLSolver", "spes", "SPES", "qed", "QED", "verieql", "VeriEQL", "testing", "Testing (DuckDB)");
 
         static void run() throws Exception {
             TreeMap<String, TreeMap<Integer, List<String[]>>> byTool = new TreeMap<>();   // tool -> rep -> rows
@@ -408,7 +481,7 @@ public class Evaluate {
             System.out.println("% LaTeX rows: Verifier & EQ & NEQ & Unknown & Timeout & Error & median s\n" + latex);
             System.out.println(conflicts + " pair(s) where one verifier proved equivalence and another reported non-equivalence:"
                     + " results/conflicts.csv (check each one by hand)");
-            System.out.println("Charts for the paper: results/eval_charts.tex  (needs \\usepackage{pgfplots})");
+            System.out.println("Charts for the paper: results/eval_charts.tex  (needs \\usepackage{pgfplots} and \\usepgfplotslibrary{statistics})");
             System.out.println("Preview to look at now: results/eval_charts_preview.svg  (click it in the file list)");
         }
 
@@ -485,7 +558,7 @@ public class Evaluate {
         final Map<String, int[]> verdictCounts = new LinkedHashMap<>();   // tool -> count per VERDICTS entry
         final Map<String, double[]> featurePct = new LinkedHashMap<>();   // tool -> % definite answers per feature
         final int[] featureSize = new int[Compare.FEATURES.length];
-        final Map<String, double[]> featureTime = new LinkedHashMap<>();  // tool -> median seconds per answered pair, per feature (NaN = none)
+        final Map<String, List<List<Double>>> featureTimes = new LinkedHashMap<>();  // tool -> per feature: times of the answered pairs
         int nPairs;
 
         Chart(Map<String, List<String>> verdicts, Map<String, List<Double>> times) throws IOException {
@@ -511,29 +584,42 @@ public class Evaluate {
                 double[] pct = new double[Compare.FEATURES.length];
                 for (int f = 0; f < pct.length; f++) pct[f] = seen[f] == 0 ? 0 : 100.0 * answered[f] / seen[f];
                 featurePct.put(t, pct);
-                // median time of the pairs this verifier answered (EQ or NEQ), per feature
-                double[] ft = new double[Compare.FEATURES.length];
-                for (int f = 0; f < ft.length; f++) {
+                // times of the pairs this verifier answered (EQ or NEQ), per feature
+                List<List<Double>> ft = new ArrayList<>();
+                for (int f = 0; f < Compare.FEATURES.length; f++) {
                     List<Double> xs = new ArrayList<>();
                     for (int i = 0; i < v.size() && i < feats.size(); i++)
                         if (feats.get(i).contains(f) && (v.get(i).equals("EQ") || v.get(i).equals("NEQ"))) xs.add(times.get(t).get(i));
-                    ft[f] = xs.isEmpty() ? Double.NaN : Compare.median(xs);
+                    ft.add(xs);
                 }
-                featureTime.put(t, ft);
+                featureTimes.put(t, ft);
             }
             for (int i = 0; i < Math.min(nPairs, feats.size()); i++) for (int f : feats.get(i)) featureSize[f]++;
         }
 
         String label(String t) { return Compare.LABEL.getOrDefault(t, t); }
 
+        /** Decades spanned by all answered times: {lowest, highest} power of ten, or null if there are none. */
+        int[] decades() {
+            double lo = Double.MAX_VALUE, hi = 0;
+            for (var ft : featureTimes.values()) for (var xs : ft) for (double x : xs) { lo = Math.min(lo, x); hi = Math.max(hi, x); }
+            if (hi <= 0) return null;
+            int e0 = (int) Math.floor(Math.log10(Math.max(lo, 0.01)) - 0.3), e1 = Math.max((int) Math.ceil(Math.log10(hi)), e0 + 1);
+            return new int[]{e0, e1};
+        }
+
+        static String decadeLabel(int e) {
+            return e >= 0 ? "" + (long) Math.pow(10, e) : String.format(Locale.ROOT, "%." + (-e) + "f", Math.pow(10, e));
+        }
+
         // ---------- pgfplots, for the paper
         String latex() {
-            StringBuilder t = new StringBuilder("% Generated by: java Evaluate.java compare. Needs \\usepackage{pgfplots}.\n");
+            StringBuilder t = new StringBuilder("% Generated by: java Evaluate.java compare. Needs \\usepackage{pgfplots} and \\usepgfplotslibrary{statistics}.\n");
             for (String tool : tools) t.append("\\definecolor{qev-").append(tool).append("}{HTML}{").append(Compare.HEX.getOrDefault(tool, "555555")).append("}\n");
             for (int k = 0; k < Compare.VERDICTS.length; k++) t.append("\\definecolor{qev-v").append(k).append("}{HTML}{").append(Compare.VERDICT_HEX[k]).append("}\n");
             t.append("\\begin{tikzpicture}\n");
             // (a) verdicts: one horizontal stacked bar per verifier, first verifier on top
-            t.append("\\begin{axis}[name=verdicts, xbar stacked, bar width=9pt, width=0.42\\linewidth, height=3.9cm,\n");
+            t.append("\\begin{axis}[name=verdicts, xbar stacked, bar width=9pt, width=0.38\\linewidth, height=3.9cm,\n");
             t.append("  xmin=0, xmax=" + nPairs + ", xlabel={Pairs (of " + nPairs + ")}, ytick={");
             for (int i = 0; i < tools.size(); i++) t.append(i == 0 ? "" : ",").append(i + 1);
             t.append("}, yticklabels={");
@@ -568,13 +654,13 @@ public class Evaluate {
             t.append("\\end{axis}\n").append(labels);
             // (b) definite answers by SQL feature: grouped vertical bars, one color per verifier
             t.append("\\begin{axis}[name=features, at={(verdicts.east)}, anchor=west, xshift=1.6cm, ybar, bar width=" + (tools.size() > 3 ? 3.5 : 5) + "pt,\n");
-            t.append("  width=0.56\\linewidth, height=3.9cm, ymin=0, ymax=100, ylabel={Pairs answered (\\%)},\n");
+            t.append("  width=0.52\\linewidth, height=3.9cm, ymin=0, ymax=100, ylabel={Pairs answered (\\%)},\n");
             t.append("  xtick={1,...," + Compare.FEATURES.length + "}, xmin=0.5, xmax=" + (Compare.FEATURES.length + 0.5) + ", xticklabels={");
-            for (int f = 0; f < Compare.FEATURES.length; f++) t.append(f == 0 ? "" : ",").append("{" + Compare.FEATURES[f] + "\\\\(" + featureSize[f] + ")}");
+            for (int f = 0; f < Compare.FEATURES.length; f++) t.append(f == 0 ? "" : ",").append("{" + Compare.FEATURES_TEX[f] + "\\\\(" + featureSize[f] + ")}");
             t.append("}, xticklabel style={align=center},\n");
             t.append("  tick label style={font=\\scriptsize}, label style={font=\\footnotesize}, title style={font=\\footnotesize},\n");
             t.append("  title={(b) Definite answers by SQL feature}, ymajorgrids, grid style={black!10},\n");
-            t.append("  legend style={font=\\scriptsize, draw=none, fill=none, legend columns=-1, at={(0.5,-0.42)}, anchor=north},\n");
+            t.append("  legend style={font=\\scriptsize, draw=none, fill=none, legend columns=-1, at={(0.5,-0.62)}, anchor=north},\n");
             t.append("  legend image code/.code={\\fill[#1] (0cm,-0.08cm) rectangle (0.25cm,0.08cm);}]\n");
             for (String tool : tools) {
                 t.append("\\addplot[fill=qev-" + tool + ", draw=none] coordinates {");
@@ -583,26 +669,34 @@ public class Evaluate {
                 t.append("};\n\\addlegendentry{" + label(tool) + "}\n");
             }
             t.append("\\end{axis}\n");
-            // (c) median time per answered pair, by SQL feature (log scale), under (b)
-            double tmin = Double.MAX_VALUE, tmax = 0;
-            for (double[] ft : featureTime.values()) for (double x : ft) if (!Double.isNaN(x)) { tmin = Math.min(tmin, x); tmax = Math.max(tmax, x); }
-            if (tmax > 0) {
-                // bars are drawn on a linear axis of log10(seconds), with decade labels, so they all start at the bottom
-                int e0 = (int) Math.floor(Math.log10(Math.max(tmin, 0.01)) - 0.3), e1 = Math.max((int) Math.ceil(Math.log10(tmax)), e0 + 1);
-                t.append("\\begin{axis}[at={(features.south)}, anchor=north, yshift=-2.5cm, ybar, bar width=" + (tools.size() > 3 ? 3.5 : 5) + "pt,\n");
-                t.append("  width=0.56\\linewidth, height=3.9cm, ymin=0, ymax=" + (e1 - e0) + ", ytick={0,...," + (e1 - e0) + "}, yticklabels={");
-                for (int e = e0; e <= e1; e++) t.append(e == e0 ? "" : ",").append(e >= 0 ? "" + (long) Math.pow(10, e) : String.format(Locale.ROOT, "%." + (-e) + "f", Math.pow(10, e)));
-                t.append("},\n  ylabel={Median time (s, log scale)},\n");
+            // (c) candlesticks: time per answered pair, by SQL feature, one box per verifier (log scale), under (b).
+            // Drawn on a linear axis of log10(seconds) with decade labels. Box = middle half of the pairs,
+            // line = median, whiskers = fastest and slowest pair.
+            int[] dec = decades();
+            if (dec != null) {
+                int e0 = dec[0], e1 = dec[1], k = tools.size();
+                double step = 0.8 / k;
+                t.append("\\begin{axis}[at={(features.south)}, anchor=north, yshift=-3.0cm, boxplot/draw direction=y,\n");
+                t.append("  width=0.52\\linewidth, height=3.9cm, ymin=0, ymax=" + (e1 - e0) + ", ytick={0,...," + (e1 - e0) + "}, yticklabels={");
+                for (int e = e0; e <= e1; e++) t.append(e == e0 ? "" : ",").append(decadeLabel(e));
+                t.append("},\n  ylabel={Time (s, log scale)},\n");
                 t.append("  xtick={1,...," + Compare.FEATURES.length + "}, xmin=0.5, xmax=" + (Compare.FEATURES.length + 0.5) + ", xticklabels={");
-                for (int f = 0; f < Compare.FEATURES.length; f++) t.append(f == 0 ? "" : ",").append(Compare.FEATURES[f]);
-                t.append("},\n  tick label style={font=\\scriptsize}, label style={font=\\footnotesize}, title style={font=\\footnotesize},\n");
-                t.append("  title={(c) Median time per answered pair, by SQL feature}, ymajorgrids, grid style={black!10}]\n");
-                for (String tool : tools) {
-                    t.append("\\addplot[fill=qev-" + tool + ", draw=none] coordinates {");
-                    double[] ft = featureTime.get(tool);
-                    for (int f = 0; f < ft.length; f++) if (!Double.isNaN(ft[f]))
-                        t.append(String.format(Locale.ROOT, "(%d,%.3f)", f + 1, Math.max(Math.log10(Math.max(ft[f], 1e-3)) - e0, 0)));
-                    t.append("};\n");
+                for (int f = 0; f < Compare.FEATURES.length; f++) t.append(f == 0 ? "" : ",").append("{" + Compare.FEATURES_TEX[f] + "}");
+                t.append("}, xticklabel style={align=center},\n  tick label style={font=\\scriptsize}, label style={font=\\footnotesize}, title style={font=\\footnotesize},\n");
+                t.append("  title={(c) Time per answered pair, by SQL feature}, ymajorgrids, grid style={black!10}]\n");
+                for (int i = 0; i < k; i++) {
+                    String tool = tools.get(i);
+                    for (int f = 0; f < Compare.FEATURES.length; f++) {
+                        List<Double> xs = featureTimes.get(tool).get(f);
+                        if (xs.isEmpty()) continue;
+                        List<Double> lg = new ArrayList<>();
+                        for (double x : xs) lg.add(Math.max(Math.log10(Math.max(x, 1e-3)) - e0, 0));
+                        t.append(String.format(Locale.ROOT,
+                                "\\addplot[fill=qev-%s, draw=black, line width=0.3pt, boxplot prepared={draw position=%.3f, box extend=%.3f,"
+                                + " lower whisker=%.3f, lower quartile=%.3f, median=%.3f, upper quartile=%.3f, upper whisker=%.3f}] coordinates {};%n",
+                                tool, f + 1 + (i - (k - 1) / 2.0) * step, step * 0.8, Collections.min(lg), Compare.quantile(lg, 0.25),
+                                Compare.quantile(lg, 0.5), Compare.quantile(lg, 0.75), Collections.max(lg)));
+                    }
                 }
                 t.append("\\end{axis}\n");
             }
@@ -617,7 +711,7 @@ public class Evaluate {
                     "<svg xmlns='http://www.w3.org/2000/svg' width='%d' height='%d' font-family='serif' font-size='12'>%n" +
                     "<rect width='100%%' height='100%%' fill='white'/>%n", W, H));
             // (a) verdicts
-            int ax = 95, ay = 40, aw = 260, rowH = 28;
+            int ax = 120, ay = 40, aw = 240, rowH = 28;
             s.append(text(ax + aw / 2, 20, "(a) Verdicts", "middle", 13));
             for (int i = 0; i < tools.size(); i++) {
                 int y = ay + i * (rowH + 8);
@@ -668,39 +762,46 @@ public class Evaluate {
                 s.append(text((int) cx, by + bh + 15, Compare.FEATURES[f], "middle", 11));
                 s.append(text((int) cx, by + bh + 28, "(" + featureSize[f] + ")", "middle", 10));
             }
+            int lx = bx - 20;
             for (int i = 0; i < tools.size(); i++) {
-                int lx = bx + 20 + i * 90, yy = by + bh + 52;
+                int yy = by + bh + 52;
                 s.append(String.format("<rect x='%d' y='%d' width='12' height='10' fill='#%s'/>%n", lx, yy - 9, Compare.HEX.getOrDefault(tools.get(i), "555555")));
                 s.append(text(lx + 16, yy, label(tools.get(i)), "start", 11));
+                lx += 30 + (int) (label(tools.get(i)).length() * 6.2);
             }
-            // (c) median time per answered pair, by SQL feature (log scale)
+            // (c) candlesticks: time per answered pair, by SQL feature (log scale)
             int cy = 345, ch = 200;
-            double tmin = Double.MAX_VALUE, tmax = 0;
-            for (double[] ft : featureTime.values()) for (double x : ft) if (!Double.isNaN(x)) { tmin = Math.min(tmin, x); tmax = Math.max(tmax, x); }
-            s.append(text(bx + bw / 2, cy - 10, "(c) Median time per answered pair, by SQL feature", "middle", 13));
+            s.append(text(bx + bw / 2, cy - 10, "(c) Time per answered pair, by SQL feature", "middle", 13));
             s.append(String.format("<rect x='%d' y='%d' width='%d' height='%d' fill='none' stroke='black'/>%n", bx, cy, bw, ch));
-            if (tmax > 0) {
-                double e0 = Math.floor(Math.log10(Math.max(tmin, 0.01)) - 0.3), e1 = Math.max(Math.ceil(Math.log10(tmax)), e0 + 1);
-                for (int e = (int) e0; e <= (int) e1; e++) {
+            int[] dec = decades();
+            if (dec != null) {
+                double e0 = dec[0], e1 = dec[1];
+                for (int e = dec[0]; e <= dec[1]; e++) {
                     double y = cy + ch - ch * (e - e0) / (e1 - e0);
-                    String lbl = e >= 0 ? "" + (long) Math.pow(10, e) : String.format(Locale.ROOT, "%." + (-e) + "f", Math.pow(10, e));
                     s.append(String.format(Locale.ROOT, "<line x1='%d' y1='%.1f' x2='%d' y2='%.1f' stroke='#eee'/>%n", bx, y, bx + bw, y));
-                    s.append(text(bx - 5, (int) y + 4, lbl, "end", 10));
+                    s.append(text(bx - 5, (int) y + 4, decadeLabel(e), "end", 10));
                 }
+                java.util.function.DoubleUnaryOperator ypos = v -> cy + ch - ch * (Math.log10(Math.max(v, Math.pow(10, e0))) - e0) / (e1 - e0);
                 for (int f = 0; f < Compare.FEATURES.length; f++) {
                     double cx = bx + slot * (f + 0.5);
                     for (int i = 0; i < tools.size(); i++) {
-                        double v = featureTime.get(tools.get(i))[f];
-                        if (Double.isNaN(v)) continue;
-                        double h = ch * (Math.log10(Math.max(v, Math.pow(10, e0))) - e0) / (e1 - e0);
-                        double x = cx + (i - tools.size() / 2.0) * barW;
-                        s.append(String.format(Locale.ROOT, "<rect x='%.1f' y='%.1f' width='%.1f' height='%.1f' fill='#%s'/>%n",
-                                x, cy + ch - h, barW - 1, h, Compare.HEX.getOrDefault(tools.get(i), "555555")));
+                        List<Double> xs = featureTimes.get(tools.get(i)).get(f);
+                        if (xs.isEmpty()) continue;
+                        double x = cx + (i - tools.size() / 2.0) * barW, mid = x + (barW - 1) / 2;
+                        double mn = ypos.applyAsDouble(Collections.min(xs)), mx = ypos.applyAsDouble(Collections.max(xs));
+                        double q1 = ypos.applyAsDouble(Compare.quantile(xs, 0.25)), q3 = ypos.applyAsDouble(Compare.quantile(xs, 0.75));
+                        double md = ypos.applyAsDouble(Compare.quantile(xs, 0.5));
+                        s.append(String.format(Locale.ROOT,
+                                "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black'/>%n"
+                                + "<rect x='%.1f' y='%.1f' width='%.1f' height='%.1f' fill='#%s' stroke='black' stroke-width='0.5'/>%n"
+                                + "<line x1='%.1f' y1='%.1f' x2='%.1f' y2='%.1f' stroke='black' stroke-width='1.5'/>%n",
+                                mid, mn, mid, mx, x, q3, barW - 1, Math.max(q1 - q3, 1), Compare.HEX.getOrDefault(tools.get(i), "555555"),
+                                x, md, x + barW - 1, md));
                     }
                     s.append(text((int) cx, cy + ch + 15, Compare.FEATURES[f], "middle", 11));
                 }
             }
-            s.append(String.format("<text x='%d' y='%d' text-anchor='middle' transform='rotate(-90 %d %d)'>Median time (s)</text>%n",
+            s.append(String.format("<text x='%d' y='%d' text-anchor='middle' transform='rotate(-90 %d %d)'>Time (s)</text>%n",
                     bx - 32, cy + ch / 2, bx - 32, cy + ch / 2));
             return s.append("</svg>\n").toString();
         }
