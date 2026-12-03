@@ -1,3 +1,6 @@
 tools/
 results/
 setup.log
+FINDINGS.md
+.DS_Store
+testing/__pycache__

@@ -16,8 +16,7 @@ import java.util.concurrent.TimeUnit;
  *   java Evaluate.java compare                                                  tables and charts
  *   java Evaluate.java retry <verifier> [seconds] [run]                         rerun only the ERROR pairs of one run
  * Verifiers: sqlsolver, qed, spes, verieql, testing
- * One command does ONE run. Run 1 covers the shared benchmarks and each verifier's own suites; runs 2
- * and 3 (e.g. on later days) repeat only the shared benchmarks. "compare" combines all runs found in
+ * One command does ONE run. "compare" combines all runs found in
  * results/: verdicts from run 1, the time of a pair is its median over the runs.
  * In every run the pairs go in a different random order (seed = run number), so that the order cannot
  * bias the times; each pair keeps its fixed ID, and results are written in ID order.
