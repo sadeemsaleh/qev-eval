@@ -53,7 +53,7 @@ public class Evaluate {
 
         public Map<String, List<Path[]>> benchmarks() throws IOException {
             Map<String, List<Path[]>> out = new LinkedHashMap<>();
-            List<Path> dirs = new ArrayList<>(sortedDirs(Paths.get("benchmarks")));
+            List<Path> dirs = new ArrayList<>(sortedDirs(Paths.get("benchmarks-sqlsolver")));
             dirs.sort(Comparator.comparing((Path d) -> SHARED.contains(d.getFileName().toString()) ? SHARED.indexOf(d.getFileName().toString()) : 99)
                     .thenComparing(Path::toString));
             for (Path dir : dirs) {
